@@ -583,3 +583,24 @@ operations and an `AdminUser` schema, and the role column's enum is corrected to
   point there), and no admin users screen (B18). Until then the flow is exercised through the API.
 - **A deactivated user's leads keep their owner.** Reassigning them is a separate admin action.
 - **The HTTP mail transport has not met a real provider** — it needs a relay URL and token from ops.
+
+## S3 (part) — on `s3/a10-device-registry` (stacked on A9)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **A10** | Dev 2 | Migration `0005`: `devices`, one row per user + device, under RLS. Login, refresh and invite accept register the device and restart its offline window; when two online sign-ins are further apart than `offlineSessionDays`, the time past the window is kept as the device's lapse. A push refuses each change whose HLC wall time falls in that lapse (`rejected` / `offline_expired`, a new reason in `@simplecrm/shared`). `GET /v1/devices` (own; `?userId=` or `?all=1` with `user:manage`) and `POST /v1/devices/{id}/revoke` (own, or anyone's with `user:manage`): the device's refresh tokens are revoked and its next refresh and push answer 401 `device_revoked`, while the user's other devices keep their sessions. A password sign-in admits a revoked device again. |
+
+**Verified** — CI: 5 new unit tests for the window rules (`devices.logic.ts`), and the black-box suite at
+**ALL PASSED (192 checks)**, 22 new. The lapse is proven end to end: the suite moves a device's last online
+sign-in back 20 days through the app's own RLS-bound role, refreshes, and pushes three changes — made inside
+the window, after it lapsed, and after signing in again — and only the middle one is refused. The RLS suite
+now also covers `user_tokens` and `devices`.
+
+**Not done**
+
+- **No screens.** There is no device list on the web or mobile yet; it belongs with the admin screens (B18)
+  and the You tab.
+- **A revoked device's access token still works for up to 15 minutes** for reads: the access token does not
+  name its device. Pushes are refused at once.
+- **Clients do not yet explain `offline_expired`**: the change is dropped from the outbox like any rejection.
+  B3 adds the countdown and the explanation.
