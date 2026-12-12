@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useSyncExternalStore } from 'react';
 import type { Mutation, SyncRow } from '@simplecrm/shared';
 import { HttpTransport, SyncEngine, type StorageAdapter, type SyncStatus } from '@simplecrm/sync';
-import { API_BASE, getToken, type Session } from '../app/session';
+import { API_BASE, getToken, type Session, WIPE_EVENT } from '../app/session';
 
 interface RowRec { entity: string; id: string; row: SyncRow }
 class CrmDb extends Dexie {
@@ -48,7 +48,8 @@ export function startEngine(session: Session) {
   engine = new SyncEngine(adapter, new HttpTransport(API_BASE, getToken), session.deviceId, {
     onStatus: (status, pending) => setState({ status, pending }),
     onRejected: (m, reason) => rejections.push(`${m.entity} change was rejected (${reason})`),
-    onWipe: () => void wipeLocal(),
+    // A9: sign out as well as wiping, or the UI would sit on a deleted database. App.tsx does both.
+    onWipe: () => window.dispatchEvent(new Event(WIPE_EVENT)),
   });
   // ask the browser not to evict our data
   void navigator.storage?.persist?.();

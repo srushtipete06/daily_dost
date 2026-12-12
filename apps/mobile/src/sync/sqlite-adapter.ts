@@ -21,6 +21,17 @@ export class SqliteAdapter implements StorageAdapter {
     return new SqliteAdapter(db);
   }
 
+  /**
+   * A9/C2 · Sign-out and remote wipe. Empties the tables first, so the data is gone even if the
+   * file cannot be deleted because another connection still holds it, then deletes the file.
+   */
+  static async destroy(name: string) {
+    const db = await SQLite.openDatabaseAsync(`${name}.db`);
+    try { await db.execAsync('DELETE FROM rows; DELETE FROM outbox; DELETE FROM meta;'); } catch { /* tables never created */ }
+    await db.closeAsync().catch(() => undefined);
+    await SQLite.deleteDatabaseAsync(`${name}.db`).catch(() => undefined);
+  }
+
   async getRow(e: string, id: string) {
     const r = await this.db.getFirstAsync<{ json: string }>('SELECT json FROM rows WHERE entity=? AND id=?', e, id);
     return r ? (JSON.parse(r.json) as SyncRow) : undefined;

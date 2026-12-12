@@ -29,12 +29,13 @@ export class AuthService {
     return this.db.tx(tenant.id, async (c) => {
       const r = await c.query(`select * from users where lower(email) = lower($1) and status = 'active'`, [email]);
       const u = r.rows[0];
-      // verify against a dummy hash if user missing to keep timing similar
-      const ok = u ? await verify(u.password_hash, password) : false;
+      // A9: an invited user has no password until they accept, and cannot sign in before then.
+      const ok = u?.password_hash ? await verify(u.password_hash, password).catch(() => false) : false;
       if (!ok) throw new UnauthorizedException('invalid credentials');
       await c.query(`insert into audit_log(tenant_id,user_id,action,meta) values($1,$2,'login',$3)`,
         [tenant.id, u.id, { deviceId }]);
-      return this.issue(c, tenant, u, randomUUID(), deviceId);
+      await c.query(`update users set last_login_at = now() where id = $1`, [u.id]);
+      return this.issueSession(c, tenant, u, randomUUID(), deviceId);
     });
   }
 
@@ -47,6 +48,12 @@ export class AuthService {
     return this.db.tx(tenant.id, async (c) => {
       const t = (await c.query(`select * from refresh_tokens where id = $1`, [id])).rows[0];
       if (!t || t.token_hash !== sha(secret)) throw new UnauthorizedException();
+      // A9: deactivation revokes every refresh token, so without this check a deactivated device
+      // would only hear "reuse detected". Tell it the truth, and whether it must destroy its data.
+      // Only a holder of a genuine token gets this far, so it reveals nothing to a guesser.
+      const owner = (await c.query(`select status, wipe_requested_at from users where id = $1`, [t.user_id])).rows[0];
+      if (!owner || owner.status !== 'active')
+        throw new UnauthorizedException({ error: 'user_disabled', wipe: !!owner?.wipe_requested_at });
       if (t.revoked_at) {
         await c.query(`update refresh_tokens set revoked_at = now() where family_id = $1 and revoked_at is null`, [t.family_id]);
         await c.query('commit'); await c.query('begin'); // persist the revocation, then reject
@@ -56,16 +63,21 @@ export class AuthService {
       const u = (await c.query(`select * from users where id = $1 and status = 'active'`, [t.user_id])).rows[0];
       if (!u) throw new UnauthorizedException();
       await c.query(`update refresh_tokens set revoked_at = now() where id = $1`, [id]);
-      return this.issue(c, tenant, u, t.family_id, deviceId ?? t.device_id);
+      return this.issueSession(c, tenant, u, t.family_id, deviceId ?? t.device_id);
     });
   }
 
   async logout(tenantId: string, userId: string) {
-    await this.db.tx(tenantId, (c) =>
-      c.query(`update refresh_tokens set revoked_at = now() where user_id = $1 and revoked_at is null`, [userId]));
+    await this.db.tx(tenantId, (c) => this.revokeAll(c, userId));
   }
 
-  private async issue(c: import('pg').PoolClient, tenant: any, u: any, family: string, deviceId?: string): Promise<TokenPair> {
+  /** Ends every session of this user: used by logout, deactivation and password reset. */
+  async revokeAll(c: import('pg').PoolClient, userId: string) {
+    await c.query(`update refresh_tokens set revoked_at = now() where user_id = $1 and revoked_at is null`, [userId]);
+  }
+
+  /** `tenant` needs `id` and `settings`; `u` is a users row. */
+  async issueSession(c: import('pg').PoolClient, tenant: any, u: any, family: string = randomUUID(), deviceId?: string): Promise<TokenPair> {
     const id = randomUUID();
     const secret = randomBytes(32).toString('base64url');
     await c.query(

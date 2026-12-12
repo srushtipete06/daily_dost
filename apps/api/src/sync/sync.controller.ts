@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpException, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
-import { Ctx, RequestCtx } from '../auth/decorators';
+import { AllowWipe, Ctx, RequestCtx } from '../auth/decorators';
 import { SyncService, UpgradeRequired } from './sync.service';
 
 const pushSchema = z.object({
@@ -31,7 +31,7 @@ export class SyncController {
    * A19 · `protocol` is optional so an older build keeps working until MIN_SYNC_PROTOCOL moves;
    * once it does, that build is told to upgrade here rather than being handed rows it cannot merge.
    */
-  @Get('pull')
+  @Get('pull') @AllowWipe()
   async pull(
     @Ctx() ctx: RequestCtx,
     @Query('cursor') cursor = '0',

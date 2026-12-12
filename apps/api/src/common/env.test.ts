@@ -35,6 +35,13 @@ describe('A2 · environment validation', () => {
     expect(() => loadEnv(prod)).toThrow(/WA_APP_SECRET/);
   });
 
+  it('A9 · refuses the log mailer in production and an http mailer with no URL', () => {
+    expect(() => loadEnv({ ...base, MAILER_TRANSPORT: 'http' } as NodeJS.ProcessEnv)).toThrow(/MAILER_HTTP_URL/);
+    const prod = { ...base, NODE_ENV: 'production', WA_APP_SECRET: 's', WA_VERIFY_TOKEN: 'v' } as NodeJS.ProcessEnv;
+    expect(() => loadEnv(prod)).toThrow(/MAILER_TRANSPORT/);
+    expect(loadEnv({ ...prod, MAILER_TRANSPORT: 'http', MAILER_HTTP_URL: 'https://relay.test/send' } as NodeJS.ProcessEnv).MAILER_TRANSPORT).toBe('http');
+  });
+
   it('knows about every variable the source actually reads', () => {
     const known = new Set(Object.keys(envSchema._def.schema.shape));
     const files: string[] = [];

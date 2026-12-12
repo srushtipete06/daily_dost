@@ -25,6 +25,12 @@
       ]
     },
     "plugins": [
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "SimpleCRM uses Face ID to unlock the app."
+        }
+      ],
       "expo-secure-store",
       "expo-sqlite"
     ],

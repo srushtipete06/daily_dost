@@ -38,6 +38,9 @@ export async function login(tenant: string, email: string, password: string): Pr
 
 export function logout() { save(null); }
 
+/** A9 · Fired when the server orders this device to destroy its local data. */
+export const WIPE_EVENT = 'simplecrm:wipe';
+
 let refreshing: Promise<string> | null = null;
 /** Returns a valid access token; refreshes when near expiry. Offline => returns the stale token (sync will just fail). */
 export async function getToken(): Promise<string> {
@@ -50,7 +53,14 @@ export async function getToken(): Promise<string> {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ refreshToken: s.refreshToken, deviceId: s.deviceId }),
       });
-      if (res.status === 401) { logout(); throw Object.assign(new Error('session ended'), { code: 'AUTH' }); }
+      if (res.status === 401) {
+        // A9: a deactivated account with a remote wipe pending says so here once its access token
+        // has expired; App.tsx destroys the local copy when it hears this.
+        const body = await res.json().catch(() => ({}));
+        logout();
+        if ((body as { wipe?: boolean }).wipe) window.dispatchEvent(new Event(WIPE_EVENT));
+        throw Object.assign(new Error('session ended'), { code: 'AUTH' });
+      }
       if (!res.ok) throw new Error('refresh failed');
       const next = toSession(await res.json());
       save(next);

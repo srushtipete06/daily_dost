@@ -123,6 +123,24 @@ components:
               reason: { type: string }
               duplicateOf: { type: string, format: uuid }
               name: { type: string }
+    AdminUser:
+      type: object
+      description: A9. `status` is derived - deactivated, invited (no password yet) or active.
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { type: string, enum: [owner, sales_manager, sales_exec, marketing_manager, viewer] }
+        managerId: { type: string, format: uuid, nullable: true }
+        status: { type: string, enum: [active, invited, deactivated] }
+        invitedAt: { type: string, format: date-time, nullable: true }
+        lastLoginAt: { type: string, format: date-time, nullable: true }
+        deactivatedAt: { type: string, format: date-time, nullable: true }
+        wipeRequestedAt: { type: string, format: date-time, nullable: true }
+        invite:
+          type: object
+          description: Present when an invite was just sent.
+          properties: { sent: { type: boolean }, expiresAt: { type: string, format: date-time } }
     Session:
       type: object
       required: [accessToken, refreshToken, expiresIn, offlineSessionDays, user]
@@ -235,7 +253,10 @@ paths:
       tags: [auth]
       security: []
       summary: Rotate a refresh token.
-      description: Single use. Presenting a rotated token revokes the whole family (reuse detection).
+      description: |
+        Single use. Presenting a rotated token revokes the whole family (reuse detection).
+        A9: for a deactivated user the 401 body is `{ error: user_disabled, wipe }`; with `wipe: true`
+        the client must destroy its local data.
       requestBody:
         required: true
         content:
@@ -247,6 +268,69 @@ paths:
       responses:
         '201': { description: New token pair., content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/auth/invite/accept:
+    post:
+      tags: [auth]
+      security: []
+      summary: Accept an invite, set a password and sign in.
+      description: |
+        A9. The token comes from the invite email link and works once, for 7 days. Only the newest
+        invite for a user works. Rate-limited to 10 a minute per address.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string, description: '`<tenantId>.<id>.<secret>`' }
+                password: { type: string, format: password, minLength: 10, maxLength: 200 }
+                deviceId: { type: string }
+      responses:
+        '201': { description: Signed in., content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '400': { description: 'Validation failed, or `invalid_token` (unknown, used, expired or superseded).', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: Too many attempts. }
+  /v1/auth/password/forgot:
+    post:
+      tags: [auth]
+      security: []
+      summary: Email a password-reset link.
+      description: |
+        A9. Always answers 202 with the same body, whether or not the workspace or address exists,
+        and does not wait for the mail. The link works once, for 1 hour. Rate-limited to 5 a minute.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant, email]
+              properties: { tenant: { type: string, description: Workspace slug. }, email: { type: string, format: email } }
+      responses:
+        '202': { description: Accepted. If the address has an active account, a link is on its way. }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { description: Too many attempts. }
+  /v1/auth/password/reset:
+    post:
+      tags: [auth]
+      security: []
+      summary: Set a new password with a reset link.
+      description: A9. Ends every existing session of the user (all refresh tokens are revoked).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, format: password, minLength: 10, maxLength: 200 }
+      responses:
+        '201': { description: Password changed. Sign in again. }
+        '400': { description: 'Validation failed, or `invalid_token`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: Too many attempts. }
   /v1/auth/logout:
     post:
       tags: [auth]
@@ -548,27 +632,74 @@ paths:
       tags: [admin]
       summary: List workspace users. Requires `user:manage`.
       responses:
-        '200': { description: Users., content: { application/json: { schema: { type: array, items: { type: object, additionalProperties: true } } } } }
+        '200': { description: Users., content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AdminUser' } } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
     post:
       tags: [admin]
-      summary: Create a user. Requires `user:manage`.
+      summary: Create a user, by email invite or with a password. Requires `user:manage`.
+      description: |
+        A9. Without `password` the user is created as `invited` and emailed a link to set their own;
+        the response carries `invite: { sent, expiresAt }`. If the mail could not be sent the user
+        still exists and `sent` is false: resend with `POST /v1/admin/users/{id}/invite`.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name, email, role, password]
+              required: [name, email, role]
               properties:
                 name: { type: string }
                 email: { type: string, format: email }
-                role: { type: string, enum: [owner, manager, sales_exec, marketing, viewer] }
-                password: { type: string, format: password }
+                role: { type: string, enum: [owner, sales_manager, sales_exec, marketing_manager, viewer] }
+                password: { type: string, format: password, minLength: 10, description: Omit to send an invite instead. }
+                managerId: { type: string, format: uuid, nullable: true }
       responses:
-        '201': { description: Created., content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
         '400': { $ref: '#/components/responses/ValidationFailed' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: '`email_taken`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/admin/users/{id}/invite:
+    post:
+      tags: [admin]
+      summary: Send a fresh invite link. Requires `user:manage`.
+      description: A9. Retires any earlier invite link for the user. Only for users still `invited`.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Sent (or `invite.sent` false if the mail failed). }
+        '400': { description: '`not_invited`: the user has already set a password.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
+  /v1/admin/users/{id}/deactivate:
+    post:
+      tags: [admin]
+      summary: Deactivate a user, optionally wiping their devices. Requires `user:manage`.
+      description: |
+        A9. Refused on the user's next request (401 `user_disabled`), every refresh token revoked,
+        open invite/reset links retired. With `wipe: true` each of their devices receives
+        `wipe: true` on its next sync pull (or in the 401 body of its next refresh) and destroys its
+        local copy. Their leads keep their owner: reassign them separately. You cannot deactivate
+        yourself or the last active owner.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { wipe: { type: boolean, default: false } } }
+      responses:
+        '201': { description: Deactivated., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        '400': { description: '`cannot_deactivate_self` or `last_owner`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
+  /v1/admin/users/{id}/reactivate:
+    post:
+      tags: [admin]
+      summary: Reactivate a deactivated user. Requires `user:manage`.
+      description: A9. Also clears a pending wipe. The user signs in again with their password.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Reactivated., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
 
   /webhooks/whatsapp:
     get:

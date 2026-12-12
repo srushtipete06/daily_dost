@@ -3,8 +3,11 @@ import { Reflector } from '@nestjs/core';
 import { can, type Permission, type Role } from '@simplecrm/shared';
 import { verify } from 'jsonwebtoken';
 import { DbService } from '../db/db.service';
-import { IS_PUBLIC, PERMISSION } from './decorators';
+import { ALLOW_WIPE, IS_PUBLIC, PERMISSION } from './decorators';
 import { TeamsService } from './teams.service';
+
+type GuardActor = { id: string; role: Role; teamIds: string[] };
+type Found = { actor?: GuardActor; refused?: { error: string; wipe: boolean }; wiping?: boolean };
 
 /** Global guard: JWT -> live user lookup (so deactivation is immediate) -> RBAC check. */
 @Injectable()
@@ -25,15 +28,26 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('invalid or expired token');
     }
 
-    const actor = await this.db.tx(claims.tid, async (c) => {
+    const allowWipe = !!this.reflector.getAllAndOverride<boolean>(ALLOW_WIPE, targets);
+    const found = await this.db.tx<Found>(claims.tid, async (c) => {
       // Read live so a deactivated user is locked out on the next request, not the next deploy.
-      const u = await c.query(`select id, role, status from users where id = $1`, [claims.sub]);
-      if (!u.rowCount || u.rows[0].status !== 'active') return null;
+      const u = await c.query(`select id, role, status, wipe_requested_at from users where id = $1`, [claims.sub]);
+      if (!u.rowCount) return { refused: { error: 'user_disabled', wipe: false } };
+      const row = u.rows[0];
+      if (row.status !== 'active') {
+        const wipe = !!row.wipe_requested_at;
+        // A9: let a deactivated device reach the pull that carries its wipe order, and nothing else.
+        // It gets no team scope, and the pull answers `wipe: true` before reading any data.
+        if (!(wipe && allowWipe)) return { refused: { error: 'user_disabled', wipe } };
+        return { actor: { id: row.id as string, role: row.role as Role, teamIds: [] }, wiping: true };
+      }
       // A7: the hierarchy walk is cached; see TeamsService for why and for how long.
       const teamIds = await this.teams.teamIds(c, claims.tid, claims.sub);
-      return { id: u.rows[0].id as string, role: u.rows[0].role as Role, teamIds };
+      return { actor: { id: row.id as string, role: row.role as Role, teamIds } };
     });
-    if (!actor) throw new UnauthorizedException('user disabled');
+    if (!found.actor) throw new UnauthorizedException(found.refused);
+    const actor = found.actor;
+    if (found.wiping) { req.ctx = { tenantId: claims.tid, actor }; return true; }
 
     const perm = this.reflector.getAllAndOverride<Permission | undefined>(PERMISSION, targets);
     if (perm && !can(actor.role, perm)) throw new ForbiddenException(`missing permission ${perm}`);

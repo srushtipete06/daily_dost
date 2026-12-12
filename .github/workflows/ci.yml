@@ -34,6 +34,9 @@ jobs:
       WA_VERIFY_TOKEN: vt
       WA_APP_SECRET: ci-wa-app-secret
       AI_PROVIDER: none
+      # A9: invite and reset mails land here; the black-box suite reads the links back.
+      MAILER_TRANSPORT: log
+      MAILER_OUTBOX_DIR: /tmp/simplecrm-mail
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

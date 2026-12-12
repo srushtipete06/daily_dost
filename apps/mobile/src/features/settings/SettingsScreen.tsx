@@ -1,4 +1,6 @@
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { Pressable, ScrollView, Switch, Text, View } from 'react-native';
+import { DEFAULT_LOCK_PREFS, getLockPrefs, LOCK_DELAYS, setLockPrefs, type LockPrefs } from '../../app/lock';
 import { useSession } from '../../app/session-context';
 import { useSettings } from '../../app/settings-context';
 import type { ScreenProps } from '../../app/routes';
@@ -13,6 +15,10 @@ const STATUS: Record<string, string> = {
 export function SettingsScreen({ sync, onSignOut }: ScreenProps) {
   const { name, email, role } = useSession().user;
   const settings = useSettings();
+  const [lock, setLock] = useState<LockPrefs>(DEFAULT_LOCK_PREFS);
+  useEffect(() => { void getLockPrefs().then(setLock); }, []);
+  const saveLock = (p: LockPrefs) => { setLock(p); void setLockPrefs(p); };
+  const delayLabel = (s: number) => (s === 0 ? 'Immediately' : s < 3600 ? `${s / 60} min` : `${s / 3600} h`);
 
   return (
     <ScrollView contentContainerStyle={{ padding: t.s[4] }}>
@@ -26,6 +32,26 @@ export function SettingsScreen({ sync, onSignOut }: ScreenProps) {
         <Pressable accessibilityRole="button" onPress={() => void sync.sync()} style={{ minHeight: 44, justifyContent: 'center' }}>
           <Text style={{ color: t.brand, fontWeight: '700' }}>Sync now</Text>
         </Pressable>
+      </View>
+
+      <View style={card}>
+        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', minHeight: 44 }}>
+          <Text style={{ fontWeight: '700', color: t.ink }}>App lock</Text>
+          <Switch accessibilityLabel="App lock" value={lock.enabled} onValueChange={(enabled) => saveLock({ ...lock, enabled })} />
+        </View>
+        {lock.enabled && (
+          <>
+            <Text style={{ color: t.muted }}>Lock after leaving the app for</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: t.s[2] }}>
+              {LOCK_DELAYS.map((d) => (
+                <Pressable key={d} accessibilityRole="button" accessibilityState={{ selected: lock.delaySec === d }}
+                  onPress={() => saveLock({ ...lock, delaySec: d })}
+                  style={{ minHeight: 44, justifyContent: 'center', paddingHorizontal: t.s[3], borderRadius: t.r.md, borderWidth: 1,
+                    borderColor: lock.delaySec === d ? t.brand : t.line }}>
+                  <Text style={{ color: lock.delaySec === d ? t.brand : t.muted, fontWeight: lock.delaySec === d ? '700' : '400' }}>{delayLabel(d)}</Text>
+                </Pressable>))}
+            </View>
+          </>)}
       </View>
 
       <View style={card}>

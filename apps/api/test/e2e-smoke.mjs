@@ -1,6 +1,8 @@
 // Black-box smoke test against a running API + seeded DB.
 //   API=http://localhost:3000 node apps/api/test/e2e-smoke.mjs   (password = see src/db/seed.ts)
 import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 const API = process.env.API ?? 'http://localhost:3000';
 const PW = process.env.SEED_PASSWORD ?? 'Demo@12345';
 let failed = 0, total = 0;
@@ -293,6 +295,9 @@ console.log('# role x endpoint matrix (A29)');
     ['PATCH  /v1/tenant/settings',      'y - - - -', { m: 'PATCH', p: '/v1/tenant/settings', b: {} }],
     ['GET    /v1/admin/users',          'y - - - -', { m: 'GET',   p: '/v1/admin/users' }],
     ['POST   /v1/admin/users',          'y - - - -', { m: 'POST',  p: '/v1/admin/users', b: { nonsense: true } }],
+    ['POST   /v1/admin/users/:id/invite',     'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/invite` }],
+    ['POST   /v1/admin/users/:id/deactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/deactivate`, b: {} }],
+    ['POST   /v1/admin/users/:id/reactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/reactivate` }],
     ['GET    /v1/records/leads',        'y y y y y', { m: 'GET',   p: '/v1/records/leads' }],
     ['GET    /v1/records/tasks',        'y y y y -', { m: 'GET',   p: '/v1/records/tasks', deny: 404 }],
     ['GET    /v1/records/notes',        'y y y y -', { m: 'GET',   p: '/v1/records/notes', deny: 404 }],
@@ -411,6 +416,98 @@ console.log('# keyset pagination, filter, sort and search (A30)');
   const mine = await j('/v1/records/leads?limit=200', { token: users.exec1.accessToken });
   ok(mine.body.items.every((l) => l.ownerId === users.exec1.user.id), 'a page is scoped exactly like a pull');
   ok((await j('/v1/records/tasks?limit=5', { token: users.viewer.accessToken })).status === 404, 'no read permission: the entity is not revealed');
+}
+
+console.log('# user lifecycle: invite, reset, deactivate + wipe, reactivate (A9)');
+{
+  // The API's log mailer writes each mail here (MAILER_OUTBOX_DIR); links are read back from it.
+  const OUTBOX = process.env.MAILER_OUTBOX_DIR ?? '/tmp/simplecrm-mail';
+  const linkFor = async (to, kind) => {
+    for (let i = 0; i < 30; i++) {
+      if (existsSync(OUTBOX)) {
+        const mails = readdirSync(OUTBOX).sort().reverse().map((f) => JSON.parse(readFileSync(join(OUTBOX, f), 'utf8')));
+        const m = mails.find((x) => x.to === to && x.text.includes(`/#/${kind}?token=`));
+        if (m) return decodeURIComponent(/token=([^\s]+)/.exec(m.text)[1]);
+      }
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    return null;
+  };
+  const owner = users.owner.accessToken;
+  const email = `invitee-${Date.now()}@demo.test`;
+  const NEWPW = 'Invited@12345';
+
+  const inv = await j('/v1/admin/users', { token: owner, method: 'POST', body: { email, name: 'Invited Exec', role: 'sales_exec', managerId: users.manager.user.id } });
+  ok(inv.status === 201 && inv.body.status === 'invited' && inv.body.invite?.sent === true, 'creating a user without a password sends an invite');
+  ok((await j('/v1/admin/users', { token: owner, method: 'POST', body: { email: email.toUpperCase(), name: 'Dup', role: 'viewer' } })).status === 409,
+    'the same email twice is a 409, not a 500');
+  const id = inv.body.id;
+  const signIn = (pw) => j('/v1/auth/login', { method: 'POST', body: { tenant: 'demo', email, password: pw, deviceId: 'smoke-a9' } });
+  ok((await signIn('anything-at-all')).status === 401, 'an invited user cannot sign in before accepting');
+
+  const first = await linkFor(email, 'invite');
+  ok(!!first, `the invite mail carries a link (outbox ${OUTBOX})`);
+  const again = await j(`/v1/admin/users/${id}/invite`, { token: owner, method: 'POST' });
+  ok(again.status === 201 && again.body.invite?.sent, 'the invite can be resent');
+  await new Promise((res) => setTimeout(res, 20));
+  const second = await linkFor(email, 'invite');
+  ok(second && second !== first, 'and the resend is a new link');
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: first, password: NEWPW } })).status === 400, 'the older invite link no longer works');
+  const forged = second.replace(/\.[^.]+$/, '.' + 'x'.repeat(43));
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: forged, password: NEWPW } })).status === 400, 'a forged secret is refused');
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: 'not.a.token', password: NEWPW } })).status === 400, 'a malformed token is refused, not a 500');
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: second, password: 'short' } })).status === 400, 'a short password is refused');
+  const acc = await j('/v1/auth/invite/accept', { method: 'POST', body: { token: second, password: NEWPW, deviceId: 'smoke-a9' } });
+  ok(acc.status === 201 && acc.body.accessToken && acc.body.user?.email === email, 'accepting sets the password and signs the user in');
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: second, password: NEWPW } })).status === 400, 'an invite link works once');
+  ok((await j(`/v1/admin/users/${id}/invite`, { token: owner, method: 'POST' })).status === 400, 'an accepted user cannot be re-invited');
+  let me = await signIn(NEWPW);
+  ok(me.status === 201, 'and can then sign in with it');
+  const listed = (await j('/v1/admin/users', { token: owner })).body.find((u) => u.id === id);
+  ok(listed?.status === 'active' && listed.lastLoginAt, 'the list shows them active, with a last sign-in');
+
+  console.log('#   forgot / reset');
+  const forgot = (e, tenant = 'demo') => j('/v1/auth/password/forgot', { method: 'POST', body: { tenant, email: e } });
+  const known = await forgot(email);
+  const unknown = await forgot(`nobody-${Date.now()}@demo.test`);
+  const noTenant = await forgot(email, `no-such-${Date.now()}`);
+  ok(known.status === 202 && unknown.status === 202 && noTenant.status === 202
+    && JSON.stringify(known.body) === JSON.stringify(unknown.body) && JSON.stringify(unknown.body) === JSON.stringify(noTenant.body),
+    'forgot answers the same for a known address, an unknown one and an unknown workspace');
+  const reset = await linkFor(email, 'reset');
+  ok(!!reset, 'a reset link is mailed to the known address');
+  const RESETPW = 'Reset@123456';
+  ok((await j('/v1/auth/invite/accept', { method: 'POST', body: { token: reset, password: RESETPW } })).status === 400, 'a reset link is not an invite link');
+  const oldRefresh = me.body.refreshToken;
+  ok((await j('/v1/auth/password/reset', { method: 'POST', body: { token: reset, password: RESETPW } })).status === 201, 'the reset link sets a new password');
+  ok((await j('/v1/auth/password/reset', { method: 'POST', body: { token: reset, password: RESETPW } })).status === 400, 'a reset link works once');
+  ok((await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: oldRefresh } })).status === 401, 'a reset ends the sessions that existed before it');
+  ok((await signIn(NEWPW)).status === 401, 'the old password no longer works');
+  me = await signIn(RESETPW);
+  ok(me.status === 201, 'the new one does');
+
+  console.log('#   deactivate, wipe, reactivate');
+  ok((await j(`/v1/admin/users/${users.owner.user.id}/deactivate`, { token: owner, method: 'POST', body: {} })).status === 400, 'an owner cannot deactivate themselves');
+  const access = me.body.accessToken; const refresh = me.body.refreshToken;
+  ok((await pull(access)).wipe === undefined, 'an active user is not told to wipe');
+  const off = await j(`/v1/admin/users/${id}/deactivate`, { token: owner, method: 'POST', body: { wipe: true } });
+  ok(off.status === 201 && off.body.status === 'deactivated' && off.body.wipeRequestedAt, 'the owner deactivates them with a wipe');
+  const meAfter = await j('/v1/auth/me', { token: access });
+  ok(meAfter.status === 401 && meAfter.body.error === 'user_disabled' && meAfter.body.wipe === true, 'their next request is refused, saying a wipe is due');
+  const wiped = await j('/v1/sync/pull?cursor=0&limit=1000', { token: access });
+  ok(wiped.status === 200 && wiped.body.wipe === true && wiped.body.changes.length === 0, 'their next sync pull carries the wipe order and no data');
+  ok((await push(access, [])).status === 401, 'they can no longer push');
+  const rf = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: refresh } });
+  ok(rf.status === 401 && rf.body.error === 'user_disabled' && rf.body.wipe === true, 'a refresh after expiry says the same, so an offline device still wipes');
+  ok((await signIn(RESETPW)).status === 401, 'they cannot sign in');
+  ok((await forgot(email)).status === 202, 'forgot still answers the same for them');
+
+  const on = await j(`/v1/admin/users/${id}/reactivate`, { token: owner, method: 'POST' });
+  ok(on.status === 201 && on.body.status === 'active' && !on.body.wipeRequestedAt, 'reactivating clears the wipe order');
+  me = await signIn(RESETPW);
+  ok(me.status === 201, 'a reactivated user signs in with their password');
+  const back = await j('/v1/sync/pull?cursor=0&limit=1000', { token: me.body.accessToken });
+  ok(back.status === 200 && !back.body.wipe, 'and syncs normally again');
 }
 
 console.log(failed ? `\n${failed} of ${total} checks FAILED` : `\nALL PASSED (${total} checks)`);

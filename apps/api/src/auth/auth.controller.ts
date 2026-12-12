@@ -1,14 +1,21 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
+import { LifecycleService } from '../users/lifecycle.service';
 import { AuthService } from './auth.service';
 import { Ctx, Public, RequestCtx } from './decorators';
+
+const password = z.string().min(10).max(200);
+const acceptSchema = z.object({ token: z.string().min(10).max(300), password, deviceId: z.string().optional() });
+const forgotSchema = z.object({ tenant: z.string().min(1), email: z.string().email() });
+const resetSchema = z.object({ token: z.string().min(10).max(300), password });
 
 const loginSchema = z.object({ tenant: z.string().min(1), email: z.string().email(), password: z.string().min(1), deviceId: z.string().optional() });
 const refreshSchema = z.object({ refreshToken: z.string().min(10), deviceId: z.string().optional() });
 
 @Controller('v1/auth')
 export class AuthController {
-  constructor(private auth: AuthService) {}
+  constructor(private auth: AuthService, private lifecycle: LifecycleService) {}
 
   @Public() @Post('login')
   login(@Body() body: unknown) {
@@ -20,6 +27,28 @@ export class AuthController {
   refresh(@Body() body: unknown) {
     const b = refreshSchema.parse(body);
     return this.auth.refresh(b.refreshToken, b.deviceId);
+  }
+
+  // ---- A9 · public lifecycle routes. Tighter rate limit: these are the ones worth guessing at.
+
+  @Public() @Throttle({ default: { limit: 10, ttl: 60_000 } }) @Post('invite/accept')
+  acceptInvite(@Body() body: unknown) {
+    const b = acceptSchema.parse(body);
+    return this.lifecycle.acceptInvite(b.token, b.password, b.deviceId);
+  }
+
+  /** Always 202 with the same body: whether an address has an account is not something to reveal. */
+  @Public() @Throttle({ default: { limit: 5, ttl: 60_000 } }) @Post('password/forgot') @HttpCode(202)
+  async forgot(@Body() body: unknown) {
+    const b = forgotSchema.parse(body);
+    await this.lifecycle.forgot(b.tenant, b.email);
+    return { ok: true };
+  }
+
+  @Public() @Throttle({ default: { limit: 10, ttl: 60_000 } }) @Post('password/reset')
+  reset(@Body() body: unknown) {
+    const b = resetSchema.parse(body);
+    return this.lifecycle.resetPassword(b.token, b.password);
   }
 
   @Post('logout')

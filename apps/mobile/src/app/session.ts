@@ -5,11 +5,63 @@ import type { Role } from '@simplecrm/shared';
 export const BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3000';
 const KEY = 'session';
 
+/**
+ * C2 · What survives a restart, in SecureStore (Keychain / Keystore). The access token is not in
+ * here: it lives in memory only (see `memory` below), so a backup or a rooted copy of the
+ * keystore yields at most a refresh token, which is single-use and revoked on reuse.
+ */
 export interface Sess {
-  accessToken: string;
   refreshToken: string;
+  deviceId: string;
+  /** ms epoch. Past this, the app will not open until a refresh succeeds (tenant policy). */
+  offlineUntil: number;
   user: { id: string; name: string; email: string; role: Role; tenantId: string };
 }
+
+/** The login / refresh / invite-accept response (`Session` in docs/openapi.yaml). */
+interface TokenPair {
+  accessToken: string; refreshToken: string; expiresIn: number; offlineSessionDays: number;
+  user: Sess['user'];
+}
+
+let memory: { accessToken: string; expiresAt: number } | null = null;
+let refreshing: Promise<string> | null = null;
+
+// ------------------------------------------------------------------ session end
+
+export type EndReason = { wipe: boolean; why: 'signed_out' | 'rejected' | 'disabled' };
+const endListeners = new Set<(r: EndReason) => void>();
+/** App.tsx listens: it clears the session and, on `wipe`, destroys the local database. */
+export function onSessionEnded(fn: (r: EndReason) => void) { endListeners.add(fn); return () => { endListeners.delete(fn); }; }
+export function endSession(r: EndReason) {
+  memory = null;
+  endListeners.forEach((fn) => fn(r));
+}
+
+// ------------------------------------------------------------------ storage
+
+export const readSession = async (): Promise<Sess | null> => {
+  const raw = await SecureStore.getItemAsync(KEY);
+  if (!raw) return null;
+  const s = JSON.parse(raw) as Partial<Sess> & { accessToken?: string };
+  // A session written before C2 has no offline window or device id: make it refresh once now.
+  if (!s.refreshToken || !s.user) return null;
+  return { refreshToken: s.refreshToken, user: s.user, deviceId: s.deviceId ?? newDeviceId(), offlineUntil: s.offlineUntil ?? 0 };
+};
+export const writeSession = (s: Sess) => SecureStore.setItemAsync(KEY, JSON.stringify(s));
+export const clearSession = async () => { memory = null; await SecureStore.deleteItemAsync(KEY); };
+
+const newDeviceId = () => `mobile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+/** Past its offline window, a session must reach the server before the app opens. */
+export const offlineExpired = (s: Sess, now = Date.now()) => s.offlineUntil <= now;
+
+function adopt(r: TokenPair, deviceId: string): Sess {
+  memory = { accessToken: r.accessToken, expiresAt: Date.now() + r.expiresIn * 1000 };
+  return { refreshToken: r.refreshToken, deviceId, user: r.user, offlineUntil: Date.now() + r.offlineSessionDays * 86_400_000 };
+}
+
+// ------------------------------------------------------------------ network
 
 export async function post(path: string, body: unknown) {
   const r = await fetch(BASE + path, {
@@ -19,12 +71,64 @@ export async function post(path: string, body: unknown) {
   return r.json();
 }
 
-export const readSession = async (): Promise<Sess | null> => {
-  const raw = await SecureStore.getItemAsync(KEY);
-  return raw ? (JSON.parse(raw) as Sess) : null;
-};
-export const writeSession = (s: Sess) => SecureStore.setItemAsync(KEY, JSON.stringify(s));
-export const clearSession = () => SecureStore.deleteItemAsync(KEY);
+export async function login(tenant: string, email: string, password: string): Promise<Sess> {
+  const deviceId = (await readSession())?.deviceId ?? newDeviceId();
+  const s = adopt(await post('/v1/auth/login', { tenant, email, password, deviceId }) as TokenPair, deviceId);
+  await writeSession(s);
+  return s;
+}
 
-// C2/C3: refresh-token rotation and app lock, matching apps/web/src/app/session.ts (getToken).
-export const accessTokenOf = (s: Sess) => s.accessToken;
+/** Thrown when the server could not be reached. Distinct from the session having ended. */
+export class OfflineError extends Error { code = 'OFFLINE' as const; }
+/** Thrown when the session is over (401 on refresh): the caller should already be signed out. */
+export class SessionEndedError extends Error { code = 'AUTH' as const; }
+
+/**
+ * C2 · Returns a usable access token, as apps/web/src/app/session.ts does: refreshed 60 s before
+ * it expires, one refresh in flight at a time however many callers ask, and the session ended on
+ * a 401. Offline with a token still in memory, the stale token is returned and the request fails
+ * on its own; offline with none, OfflineError.
+ *
+ * Rotation: the refresh token is single-use. The new one is written to SecureStore before the
+ * new access token is handed out, so a crash after this point cannot leave the old one behind.
+ */
+export async function getToken(): Promise<string> {
+  if (memory && memory.expiresAt - Date.now() > 60_000) return memory.accessToken;
+  refreshing ??= (async () => {
+    try {
+      const s = await readSession();
+      if (!s) throw new SessionEndedError('no session');
+      let res: Response;
+      try {
+        res = await fetch(`${BASE}/v1/auth/refresh`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ refreshToken: s.refreshToken, deviceId: s.deviceId }),
+        });
+      } catch {
+        if (memory) return memory.accessToken;
+        throw new OfflineError('offline');
+      }
+      if (res.status === 401) {
+        // A9: a deactivated account says whether this phone must also destroy its data.
+        const body = (await res.json().catch(() => ({}))) as { error?: string; wipe?: boolean };
+        await clearSession();
+        endSession({ wipe: !!body.wipe, why: body.error === 'user_disabled' ? 'disabled' : 'rejected' });
+        throw new SessionEndedError('session ended');
+      }
+      if (!res.ok) {
+        if (memory) return memory.accessToken;
+        throw new OfflineError(`refresh failed (${res.status})`);
+      }
+      const next = adopt(await res.json() as TokenPair, s.deviceId);
+      await writeSession(next);
+      return memory!.accessToken;
+    } finally { refreshing = null; }
+  })();
+  return refreshing;
+}
+
+/** Forces a refresh now (used at launch when the offline window has passed). */
+export async function refreshNow(): Promise<string> {
+  memory = null;
+  return getToken();
+}

@@ -557,3 +557,51 @@ the 426 body, the `protocol` query parameter, `wipe`, and `reason: scope` on a c
 - **No client renders the `upgrade` state** the sync engine can now reach (B4, Dev 1).
 - **`change_log` grows by one row per note and message** when a lead is reassigned. Fine at demo size;
   A22 (compaction) should land before a tenant with real volume runs this.
+
+## S3 (part) — on `s3/a9-user-lifecycle`
+
+| Task | Owner | What landed |
+|---|---|---|
+| **A9** | Dev 2 | `POST /v1/admin/users` without a password creates an **invited** user and mails a link; `/{id}/invite` resends (only the newest link works); `/{id}/deactivate` (`{ wipe }`) and `/{id}/reactivate`. Public `POST /v1/auth/invite/accept` (sets the password and signs in), `/password/forgot` (always 202, same body, mail sent in the background, 5/min) and `/password/reset` (ends every session). Tokens are `<tenantId>.<id>.<secret>`, SHA-256 only, constant-time compare, single use, 7 days / 1 hour, in `user_tokens`. `common/mailer.ts`: a `log` transport (with `MAILER_OUTBOX_DIR`, the e2e suite reads links from it) and an `http` transport behind `MAILER_*`; production refuses `log`. Migration `0004` lets `password_hash` be null. You cannot deactivate yourself or the last active owner. The list shows `active` / `invited` / `deactivated`, last sign-in and any pending wipe. |
+
+**What the wipe needed that the handover did not say**
+
+The pull already answered `wipe: true`, but a deactivated user never reached it: the guard refused them first,
+and once their access token expired the refresh answered "reuse detected" (deactivation had revoked it) and
+said nothing about wiping. Now the guard lets a deactivated user with a pending wipe reach `GET /v1/sync/pull`
+and **only** that route, with no team scope, and both the guard's 401 and the refresh 401 carry
+`{ error: 'user_disabled', wipe }` — so a phone that was offline for a week still wipes when it comes back.
+The web client signs out and deletes its database on either signal.
+
+**Verified** — CI on the branch: typecheck, 28 unit tests (4 new for the mailer, 1 for the env rules), build, and
+`npm run test:e2e` → **ALL PASSED (170 checks)**, 38 of them new, plus the 18 RLS checks. The contract gains 5
+operations and an `AdminUser` schema, and the role column's enum is corrected to the real role names.
+
+**Not done**
+
+- **No screens yet.** The web app has no invite-accept or reset page at `/#/invite` and `/#/reset` (the links
+  point there), and no admin users screen (B18). Until then the flow is exercised through the API.
+- **A deactivated user's leads keep their owner.** Reassigning them is a separate admin action.
+- **The HTTP mail transport has not met a real provider** — it needs a relay URL and token from ops.
+
+## S3 (part) — on `s3/c2-mobile-auth` (stacked on A9)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **C2** | Dev 2 | `apps/mobile/src/app/session.ts`: `getToken()` ported from the web — refresh 60 s before expiry, one refresh in flight, the rotated refresh token written to SecureStore **before** the new access token is used, session ended on 401. The access token is held in memory only. `offlineSessionDays` from the login response becomes `offlineUntil`; past it the app shows "Connect to continue" until a refresh succeeds. App lock (`app/lock.ts`, `features/auth/LockScreen.tsx`): `expo-local-authentication` with the phone's passcode as fallback, or an app PIN chosen right after sign-in on a phone with no screen lock; state in SecureStore so a force-quit comes back locked; background re-lock delay on the You tab (immediately / 1 / 5 / 15 min, default 1). Five wrong PINs sign out and clear the data. A9's wipe, from the pull or a refresh 401, signs out and deletes the SQLite file. |
+
+**Also fixed** — the You tab said signing out clears the phone's copy; it did not. Sign-out now deletes the database.
+A session the server merely refused (after a password reset, say) keeps it, so unsynced work survives.
+
+**Verified** — CI's mobile job typechecks the app against the shared packages and resolves the Expo config with
+the new plugin. **Not run on a device or emulator**: the lock, biometrics and the SQLite delete need a real
+phone, which this work did not have.
+
+**Not done**
+
+- **`apps/mobile/package-lock.json` does not list `expo-local-authentication`.** It could not be regenerated
+  without registry access; CI's `npm ci || npm install` fallback covers it. Run `npm run mobile:install` and
+  commit the lockfile.
+- **C3 (SQLCipher)** is still open: the database is deleted on wipe but not encrypted at rest.
+- **The app PIN is kept in SecureStore as typed**, not hashed: the Keystore/Keychain encrypts it, and hashing a
+  4–8 digit PIN adds little. Revisit if it ever leaves SecureStore.

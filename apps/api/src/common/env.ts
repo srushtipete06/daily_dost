@@ -23,6 +23,14 @@ export const envSchema = z.object({
   ENCRYPTION_KEY: hex64,
   OFFLINE_SESSION_DAYS: z.coerce.number().int().min(1).max(90).default(14),
 
+  // A9 · email (invites, password resets). See common/mailer.ts.
+  APP_URL: z.string().url().default('http://localhost:5173'),
+  MAILER_TRANSPORT: z.enum(['log', 'http']).default('log'),
+  MAILER_FROM: z.string().min(3).default('SimpleCRM <no-reply@localhost>'),
+  MAILER_HTTP_URL: z.string().url().optional(),
+  MAILER_HTTP_TOKEN: z.string().optional(),
+  MAILER_OUTBOX_DIR: z.string().optional(),
+
   // WhatsApp Cloud API
   WA_APP_SECRET: z.string().optional(),
   WA_VERIFY_TOKEN: z.string().optional(),
@@ -37,7 +45,11 @@ export const envSchema = z.object({
     const add = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if (env.AI_PROVIDER === 'anthropic' && !env.ANTHROPIC_API_KEY)
       add('ANTHROPIC_API_KEY', 'required when AI_PROVIDER=anthropic (set AI_PROVIDER=none to disable AI)');
+    if (env.MAILER_TRANSPORT === 'http' && !env.MAILER_HTTP_URL)
+      add('MAILER_HTTP_URL', 'required when MAILER_TRANSPORT=http');
     if (env.NODE_ENV === 'production') {
+      if (env.MAILER_TRANSPORT === 'log') add('MAILER_TRANSPORT', 'must be http in production: invite and reset links would only reach the log');
+      if (env.MAILER_OUTBOX_DIR) add('MAILER_OUTBOX_DIR', 'must not be set in production: it writes sign-in links to disk');
       if (!env.WA_APP_SECRET) add('WA_APP_SECRET', 'required in production: webhook signatures cannot be verified without it');
       if (!env.WA_VERIFY_TOKEN) add('WA_VERIFY_TOKEN', 'required in production: Meta cannot complete the webhook handshake');
       for (const k of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'] as const)
