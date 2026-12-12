@@ -298,6 +298,9 @@ console.log('# role x endpoint matrix (A29)');
     ['POST   /v1/admin/users/:id/invite',     'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/invite` }],
     ['POST   /v1/admin/users/:id/deactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/deactivate`, b: {} }],
     ['POST   /v1/admin/users/:id/reactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/reactivate` }],
+    ['GET    /v1/devices',              'y y y y y', { m: 'GET',   p: '/v1/devices' }],
+    ['GET    /v1/devices?all=1',        'y - - - -', { m: 'GET',   p: '/v1/devices?all=1' }],
+    ['POST   /v1/devices/:id/revoke',   'y y y y y', { m: 'POST',  p: `/v1/devices/${nowhere}/revoke` }],
     ['GET    /v1/records/leads',        'y y y y y', { m: 'GET',   p: '/v1/records/leads' }],
     ['GET    /v1/records/tasks',        'y y y y -', { m: 'GET',   p: '/v1/records/tasks', deny: 404 }],
     ['GET    /v1/records/notes',        'y y y y -', { m: 'GET',   p: '/v1/records/notes', deny: 404 }],
@@ -508,6 +511,67 @@ console.log('# user lifecycle: invite, reset, deactivate + wipe, reactivate (A9)
   ok(me.status === 201, 'a reactivated user signs in with their password');
   const back = await j('/v1/sync/pull?cursor=0&limit=1000', { token: me.body.accessToken });
   ok(back.status === 200 && !back.body.wipe, 'and syncs normally again');
+}
+
+console.log('# device registry and the offline window (A10)');
+{
+  const DEV = `web-smoke-a10-${Date.now()}`;
+  const signIn = (who, deviceId) => j('/v1/auth/login', { method: 'POST', body: { tenant: 'demo', email: `${who}@demo.test`, password: PW, deviceId } });
+  const pushAs = (token, deviceId, mutations) => j('/v1/sync/push', { token, method: 'POST', body: { protocol: 1, deviceId, mutations } });
+  let a = await signIn('exec1', DEV);
+  ok(a.status === 201, 'exec1 signs in on a new device');
+  const mine = await j('/v1/devices', { token: a.body.accessToken });
+  const dev = mine.body.find?.((d) => d.deviceId === DEV);
+  ok(mine.status === 200 && dev && dev.platform === 'web' && dev.userId === users.exec1.user.id, 'the device is registered on sign-in');
+  ok(dev && Math.abs(new Date(dev.offlineUntil) - Date.now() - 14 * 86_400_000) < 120_000, 'and may stay offline for the tenant window (14 days)');
+  ok(mine.body.every((d) => d.userId === users.exec1.user.id), 'a user lists only their own devices');
+  ok((await j(`/v1/devices?userId=${users.exec2.user.id}`, { token: a.body.accessToken })).status === 403, "an exec cannot list a teammate's devices");
+  const everyone = await j('/v1/devices?all=1', { token: users.owner.accessToken });
+  ok(everyone.status === 200 && everyone.body.some((d) => d.deviceId === DEV), 'an owner can list everyone’s');
+  ok((await j(`/v1/devices/${dev?.id}/revoke`, { token: users.exec2.accessToken, method: 'POST' })).status === 403, "an exec cannot revoke a teammate's device");
+
+  // The offline window, end to end. The suite cannot wait 14 days, so it moves the device's last
+  // online sign-in back 20 days through the app's own (RLS-bound) database role, then refreshes.
+  const url = process.env.DATABASE_URL;
+  if (!url) console.log('  SKIP lapse checks: DATABASE_URL is not set');
+  else {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: url });
+    await db.connect();
+    await db.query('begin');
+    await db.query(`select set_config('app.tenant_id', $1, true)`, [users.exec1.user.tenantId]);
+    const moved = await db.query(`update devices set online_auth_at = now() - interval '20 days' where device_id = $1`, [DEV]);
+    await db.query('commit'); await db.end();
+    ok(moved.rowCount === 1, 'test setup: the device last signed in online 20 days ago');
+
+    const r = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: a.body.refreshToken, deviceId: DEV } });
+    ok(r.status === 201, 'it reaches the server and refreshes');
+    const at = (msAgo) => `${String(Date.now() - msAgo).padStart(13, '0')}-0000-a10`;
+    const lead = (await pull(r.body.accessToken)).changes.find((c) => c.entity === 'leads' && c.row.ownerId === users.exec1.user.id)?.row;
+    const m = (msAgo, note) => ({ id: randomUUID(), entity: 'leads', rowId: lead.id, op: 'upsert', patch: { note }, hlc: at(msAgo) });
+    const res = await pushAs(r.body.accessToken, DEV, [m(16 * 86_400_000, 'inside the window'), m(3 * 86_400_000, 'after it lapsed'), m(0, 'after signing in again')]);
+    const st = res.body.results?.map((x) => x.reason ?? x.status);
+    ok(st?.[0] === 'applied', 'a change made inside the window is accepted, however late it arrives');
+    ok(st?.[1] === 'offline_expired', 'a change made after the window lapsed is refused as offline_expired');
+    ok(st?.[2] === 'applied', 'a change made after signing in again is accepted');
+    ok((await pushAs(r.body.accessToken, `web-other-${Date.now()}`, [m(3 * 86_400_000, 'other device')])).body.results?.[0]?.status === 'applied',
+      "the lapse belongs to the device, not the user: another device's change from that time is accepted");
+    a = r;
+  }
+
+  console.log('#   revoke one device');
+  const other = await signIn('exec1', `web-smoke-a10-other-${Date.now()}`);
+  const self = await j(`/v1/devices/${dev.id}/revoke`, { token: a.body.accessToken, method: 'POST' });
+  ok(self.status === 201, 'a user can sign one of their own devices out');
+  const rr = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: a.body.refreshToken, deviceId: DEV } });
+  ok(rr.status === 401 && rr.body.error === 'device_revoked', 'its next refresh is refused as device_revoked, not as reuse');
+  ok((await pushAs(a.body.accessToken, DEV, [])).status === 401, 'and so is its next push');
+  ok((await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: other.body.refreshToken } })).status === 201,
+    "the user's other device keeps its session");
+  const back = await signIn('exec1', DEV);
+  ok(back.status === 201 && (await pushAs(back.body.accessToken, DEV, [])).status === 201, 'signing in with the password admits the device again');
+  const byOwner = await j(`/v1/devices/${dev.id}/revoke`, { token: users.owner.accessToken, method: 'POST' });
+  ok(byOwner.status === 201, "an owner can revoke anyone's device");
 }
 
 console.log(failed ? `\n${failed} of ${total} checks FAILED` : `\nALL PASSED (${total} checks)`);

@@ -40,7 +40,8 @@ ok(!rolsuper, `the app connects as a non-superuser (${who})`);
 ok(!rolbypassrls, 'the app role cannot bypass RLS');
 
 const tables = ['users', 'leads', 'tasks', 'notes', 'messages', 'change_log',
-  'applied_mutations', 'campaigns', 'ai_runs', 'audit_log', 'lead_stage_history'];
+  'applied_mutations', 'campaigns', 'ai_runs', 'audit_log', 'lead_stage_history',
+  'user_tokens', 'devices'];
 const policies = (await pool.query(
   `select c.relname, c.relrowsecurity, c.relforcerowsecurity, count(p.polname)::int as policies
      from pg_class c left join pg_policy p on p.polrelid = c.oid

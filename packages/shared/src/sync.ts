@@ -40,7 +40,8 @@ export type MutationStatus = 'applied' | 'duplicate' | 'rejected';
 export interface MutationResult {
   id: string;
   status: MutationStatus;
-  reason?: 'forbidden' | 'invalid' | 'clock' | 'unknown_entity' | 'scope';
+  /** A10: `offline_expired` = made while the device's offline window had lapsed (FR-AUTH-03). */
+  reason?: 'forbidden' | 'invalid' | 'clock' | 'unknown_entity' | 'scope' | 'offline_expired';
 }
 export interface PushResponse {
   results: MutationResult[];

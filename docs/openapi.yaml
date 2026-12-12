@@ -66,7 +66,7 @@ components:
       properties:
         id: { type: string }
         status: { type: string, enum: [applied, rejected] }
-        reason: { type: string, enum: [forbidden, unknown_entity, clock_skew, conflict, invalid] }
+        reason: { type: string, enum: [forbidden, unknown_entity, clock, invalid, scope, offline_expired], description: '`offline_expired` (A10) - made while the device had been offline past the tenant window.' }
     TenantSettings:
       type: object
       description: A16 · Per-tenant configuration. Stages are data, not a compiled-in enum.
@@ -123,6 +123,19 @@ components:
               reason: { type: string }
               duplicateOf: { type: string, format: uuid }
               name: { type: string }
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        userName: { type: string }
+        deviceId: { type: string }
+        platform: { type: string, enum: [web, desktop, mobile] }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        onlineAuthAt: { type: string, format: date-time }
+        offlineUntil: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
     AdminUser:
       type: object
       description: A9. `status` is derived - deactivated, invited (no password yet) or active.
@@ -256,7 +269,7 @@ paths:
       description: |
         Single use. Presenting a rotated token revokes the whole family (reuse detection).
         A9: for a deactivated user the 401 body is `{ error: user_disabled, wipe }`; with `wipe: true`
-        the client must destroy its local data.
+        the client must destroy its local data. A10: for a revoked device it is `{ error: device_revoked }`.
       requestBody:
         required: true
         content:
@@ -331,6 +344,33 @@ paths:
         '201': { description: Password changed. Sign in again. }
         '400': { description: 'Validation failed, or `invalid_token`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: Too many attempts. }
+  /v1/devices:
+    get:
+      tags: [auth]
+      summary: Devices that hold a session. Your own; with `user:manage`, anyone's.
+      description: |
+        A10. A device is registered on its first sign-in; every online sign-in (login, refresh,
+        invite accept) restarts its offline window, so `offlineUntil` is when it must next reach the
+        server. `?userId=` (someone else) and `?all=1` need `user:manage`.
+      parameters:
+        - { name: userId, in: query, schema: { type: string, format: uuid } }
+        - { name: all, in: query, schema: { type: string, enum: ['1', 'true'] } }
+      responses:
+        '200': { description: Devices, most recently seen first., content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Device' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/devices/{id}/revoke:
+    post:
+      tags: [auth]
+      summary: Sign one device out. Your own, or anyone's with `user:manage`.
+      description: |
+        A10. Revokes that device's refresh tokens. Its next refresh and its next push answer 401
+        `{ error: device_revoked }`; the user's other devices are untouched. A password sign-in on
+        the device admits it again.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Revoked. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such device. }
   /v1/auth/logout:
     post:
       tags: [auth]

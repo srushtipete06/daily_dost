@@ -4,6 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'crypto';
 import { sign } from 'jsonwebtoken';
 import type { Role } from '@simplecrm/shared';
 import { DbService } from '../db/db.service';
+import { DevicesService } from './devices.service';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const REFRESH_DAYS = 30;
@@ -19,7 +20,7 @@ export interface TokenPair {
 
 @Injectable()
 export class AuthService {
-  constructor(private db: DbService) {}
+  constructor(private db: DbService, private devices: DevicesService) {}
 
   hashPassword(p: string) { return hash(p); }
 
@@ -54,6 +55,12 @@ export class AuthService {
       const owner = (await c.query(`select status, wipe_requested_at from users where id = $1`, [t.user_id])).rows[0];
       if (!owner || owner.status !== 'active')
         throw new UnauthorizedException({ error: 'user_disabled', wipe: !!owner?.wipe_requested_at });
+      // A10: revoking a device revokes its tokens; say so rather than "reuse detected", and do not
+      // let the reuse path below revoke the family on the user's other devices.
+      if (t.device_id) {
+        const dev = (await c.query(`select revoked_at from devices where user_id = $1 and device_id = $2`, [t.user_id, t.device_id])).rows[0];
+        if (dev?.revoked_at) throw new UnauthorizedException({ error: 'device_revoked', wipe: false });
+      }
       if (t.revoked_at) {
         await c.query(`update refresh_tokens set revoked_at = now() where family_id = $1 and revoked_at is null`, [t.family_id]);
         await c.query('commit'); await c.query('begin'); // persist the revocation, then reject
@@ -63,7 +70,7 @@ export class AuthService {
       const u = (await c.query(`select * from users where id = $1 and status = 'active'`, [t.user_id])).rows[0];
       if (!u) throw new UnauthorizedException();
       await c.query(`update refresh_tokens set revoked_at = now() where id = $1`, [id]);
-      return this.issueSession(c, tenant, u, t.family_id, deviceId ?? t.device_id);
+      return this.issueSession(c, tenant, u, t.family_id, deviceId ?? t.device_id, 'refresh');
     });
   }
 
@@ -77,7 +84,10 @@ export class AuthService {
   }
 
   /** `tenant` needs `id` and `settings`; `u` is a users row. */
-  async issueSession(c: import('pg').PoolClient, tenant: any, u: any, family: string = randomUUID(), deviceId?: string): Promise<TokenPair> {
+  async issueSession(c: import('pg').PoolClient, tenant: any, u: any, family: string = randomUUID(), deviceId?: string,
+    kind: 'login' | 'refresh' = 'login'): Promise<TokenPair> {
+    // A10: every online sign-in registers the device and restarts its offline window.
+    await this.devices.onlineAuth(c, tenant.id, u.id, deviceId, kind);
     const id = randomUUID();
     const secret = randomBytes(32).toString('base64url');
     await c.query(
