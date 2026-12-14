@@ -43,6 +43,8 @@ h2{font-size:var(--t-lg)}
 .empty{color:var(--muted);padding:var(--s4) 0}
 .err{color:var(--danger-ink);font-size:var(--t-sm)}
 .note{background:var(--surface-2);border:1px solid var(--line);padding:var(--s3);border-radius:var(--r-md);margin-top:var(--s2);font-size:var(--t-md)}
+.note.warn{background:var(--warn-soft);border-color:var(--warn);color:var(--ink)}
+.note .btn{margin-left:var(--s1)}
 
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-xl);padding:19px;box-shadow:var(--shadow)}
 .panel h2{margin:0 0 var(--s4)}

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { PullResponse, PushRequest, PushResponse, SyncRow } from '@simplecrm/shared';
 import { applyPatchLww } from '@simplecrm/shared';
-import { SyncEngine, type SyncProgress, type SyncStatus, type Transport } from './engine';
+import { SyncEngine, WriteBlocked, type SyncProgress, type SyncStatus, type Transport } from './engine';
 import { MemoryAdapter } from './memory-adapter';
 
 /** Minimal in-memory "server" implementing the same merge rule. */
@@ -503,5 +503,24 @@ describe('SyncEngine', () => {
     const final = server.rows.get(row.id)!;
     expect(final.stage).toBe('Negotiation');
     expect(final.temp).toBe('Hot');
+  });
+
+  it('B3 · refuses local writes while canWrite says no, and changes nothing', async () => {
+    const server = new FakeServer();
+    const store = new MemoryAdapter();
+    let reason: string | null = null;
+    const a = new SyncEngine(store, server, 'devA', { canWrite: () => reason });
+    const row = await a.create('leads', { name: 'Asha' });
+    await a.sync();
+
+    reason = 'Your offline session has ended.';
+    await expect(a.mutate('leads', row.id, { stage: 'Won' })).rejects.toBeInstanceOf(WriteBlocked);
+    await expect(a.create('leads', { name: 'Ghost' })).rejects.toThrow('Your offline session has ended.');
+    expect((await store.getRow('leads', row.id))?.stage).toBeUndefined();
+    expect(await store.outboxAll()).toHaveLength(0);
+
+    reason = null;
+    await a.mutate('leads', row.id, { stage: 'Won' });
+    expect((await store.getRow('leads', row.id))?.stage).toBe('Won');
   });
 });

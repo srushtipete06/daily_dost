@@ -9,6 +9,7 @@ import { CommandPalette, type Command } from './CommandPalette';
 import { useOpenLead, useSearchQuery } from './navigation';
 import { ROUTES } from './routes';
 import { useSession } from './session-context';
+import { OfflineBanner } from './OfflineBanner';
 
 const SYNC_LABEL = {
   offline: 'Offline',
@@ -86,6 +87,7 @@ export function Shell({ onLogout }: { onLogout: () => void }) {
           </div>
         </header>
 
+        <OfflineBanner />
         {rejections.length > 0 && <div className="note" role="status">{rejections.at(-1)}</div>}
 
         <Suspense fallback={<div className="empty">Loading…</div>}>

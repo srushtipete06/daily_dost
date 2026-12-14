@@ -696,6 +696,29 @@ now also covers `user_tokens` and `devices`.
 - **Clients do not yet explain `offline_expired`**: the change is dropped from the outbox like any rejection.
   B3 adds the countdown and the explanation.
 
+## S3 (part) — B3 on `Dev2/b3-web-session-hardening` (on top of A9 + C2 + A10)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B3** | Dev 2 | **Offline countdown:** in the last 3 days of the offline window, while the app can't reach the server, a banner says how long is left. **Expired window:** the web app used to drop the session on reload, landing the person on a blank sign-in with their unsynced work out of sight. Now it keeps the session; the sync engine refuses new writes (`canWrite` → `WriteBlocked`, in `@simplecrm/sync`, so mobile can use it too), and a banner explains why, how many changes are kept, and that reaching the server clears it — a refresh is an online sign-in (A10). **Forced re-auth:** when the server ends the session (401 on refresh), the app returns to sign-in with a note, and the person's local database is kept, so their changes go up after they sign in again. **Rejections** are now explained in words, including A10's `offline_expired`. |
+
+**Token storage review (web)**
+
+| What | Where | Why |
+|---|---|---|
+| Access token (15 min) | memory only | It authorises every request. Not in localStorage, so it is not readable by anything that reads storage, and a reload just refreshes. **Changed in B3**: it used to be stored. |
+| Refresh token (30 days) | localStorage | It has to survive a reload and a week offline. Single-use with reuse detection (a stolen copy, once used, ends the family), revocable per device (A10), ended by deactivation and password reset (A9). |
+| Device id | localStorage | Not a secret; names the device to the registry. |
+
+The remaining risk is script injection (XSS): a script running in the page can read localStorage. The fix is
+to move the refresh token to an `HttpOnly; Secure; SameSite=Strict` cookie scoped to `/v1/auth/refresh`, which
+needs the web app and the API on the same site plus a CSRF check — a deployment decision, so it is left as a
+follow-up rather than done here. Until then the defence is a strict Content-Security-Policy (no inline scripts),
+which A25 (security pass) should add.
+
+**Verified** — a new unit test proves a refused write changes nothing and queues nothing, and that writes
+resume when allowed; web and mobile typecheck in CI. **Not clicked through in a browser.**
+
 ## S3 (part) — B5 on `Dev2/b5-lead-list` (from main; independent of the auth PRs)
 
 | Task | Owner | What landed |

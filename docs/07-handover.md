@@ -322,7 +322,7 @@ Owns M14 (done), M1, M4b, M4c, M4d, M8c, M10.
 | A9 | User lifecycle: invite, password reset, deactivate + remote wipe, email adapter | 4 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no web screens for accept/reset yet; a deactivation wipe stays set so every device gets it, a role-change wipe is still cleared on the first pull |
 | C2 | Mobile auth hardening: refresh rotation, SecureStore, biometric/PIN, offline session | 3 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; not yet tried on a device |
 | A10 | Device registry + offline-session enforcement | 3 | S5 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no screens yet |
-| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | open | |
+| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | **in review** | branch `Dev2/b3-web-session-hardening`; token review in 06 |
 | B25 | Desktop app lock (PIN) + encrypted local store key | 2 | S8 | open | |
 | C3 | SQLCipher-encrypted SQLite + key in the keychain | 2 | S3 | open | |
 | B5 B6 B9 B28 | Lead list, lead form, won/lost flow, web performance pass | 12 | S4–S5 | **B5 in review** | branch `Dev2/b5-lead-list`; B6, B9, B28 open |

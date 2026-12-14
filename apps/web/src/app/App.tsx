@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { HashRouter } from 'react-router-dom';
 import { Login } from '../features/auth/Login';
-import { startEngine, wipeLocal } from '../sync/store';
-import { loadSession, logout, WIPE_EVENT, type Session } from './session';
+import { pauseEngine, startEngine, wipeLocal } from '../sync/store';
+import { loadSession, logout, SESSION_EVENT, WIPE_EVENT, type Session } from './session';
 import { SessionProvider } from './session-context';
 import { SettingsProvider } from './settings-context';
 import { Shell } from './Shell';
@@ -22,7 +22,22 @@ export function App() {
     return () => window.removeEventListener(WIPE_EVENT, onWipe);
   }, []);
 
-  if (!session) return <Login onDone={setSession} />;
+  // B3: the server ended the session (a 401 on refresh). Back to sign-in, but this person's
+  // local database stays: if they sign in again, their unsynced changes go up. Signing in as
+  // someone else opens a different database (one per user), so nothing mixes.
+  const [ended, setEnded] = useState(false);
+  useEffect(() => {
+    const onChange = () => {
+      if (!loadSession()) { pauseEngine(); setSession((cur) => { if (cur) setEnded(true); return null; }); }
+    };
+    window.addEventListener(SESSION_EVENT, onChange);
+    return () => window.removeEventListener(SESSION_EVENT, onChange);
+  }, []);
+
+  if (!session) {
+    return <Login notice={ended ? 'Your session ended. Sign in again — changes saved on this computer are kept and will sync.' : undefined}
+      onDone={(s) => { setEnded(false); setSession(s); }} />;
+  }
   return (
     <SessionProvider value={session}>
       <SettingsProvider>

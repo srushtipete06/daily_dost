@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useSyncExternalStore } from 'react';
 import type { Mutation, SyncRow } from '@simplecrm/shared';
 import { HttpTransport, SyncEngine, type StorageAdapter, type SyncProgress, type SyncStatus } from '@simplecrm/sync';
-import { API_BASE, getToken, type Session, WIPE_EVENT } from '../app/session';
+import { API_BASE, getToken, type Session, WIPE_EVENT, writeRefusal } from '../app/session';
 
 interface RowRec { entity: string; id: string; row: SyncRow }
 export class CrmDb extends Dexie {
@@ -68,28 +68,51 @@ const setState = (s: typeof state) => { state = s; listeners.forEach((l) => l())
 export const useSyncState = () => useSyncExternalStore((l) => (listeners.add(l), () => listeners.delete(l)), () => state);
 export const rejections: string[] = [];
 
+/** B3 · What the person reads when the server refused a change, by reason. */
+export function rejectionText(entity: string, reason: string) {
+  const what = entity.replace(/s$/, '');
+  if (reason === 'offline_expired')
+    return `A ${what} change made after this computer's offline limit ran out was not saved. Make it again now that you're back online.`;
+  if (reason === 'forbidden') return `A ${what} change was refused: your role can't make it.`;
+  return `A ${what} change was rejected (${reason}).`;
+}
+
+let stopEngine: (() => void) | null = null;
+
 /** One database per user+tenant so accounts never mix on a shared machine. */
 export function startEngine(session: Session) {
+  stopEngine?.(); // a second sign-in in the same tab must not leave the first one's timers running
   db = new CrmDb(`simplecrm-${session.user.tenantId}-${session.user.id}`);
   adapter = new DexieAdapter(db);
   engine = new SyncEngine(adapter, new HttpTransport(API_BASE, getToken), session.deviceId, {
     onStatus: (status, pending) => setState({ ...state, status, pending, progress: status === 'syncing' ? null : state.progress }),
     onProgress: (progress) => setState({ ...state, progress }),
-    onRejected: (m, reason) => rejections.push(`${m.entity} change was rejected (${reason})`),
+    onRejected: (m, reason) => rejections.push(rejectionText(m.entity, reason)),
     // A9: the engine clears the local rows (A20); this also signs out, or the UI would sit on an
     // empty database. App.tsx does both.
     onWipe: () => { window.dispatchEvent(new Event(WIPE_EVENT)); },
+    // B3: past the offline window nothing new is saved; OfflineBanner says why.
+    canWrite: () => writeRefusal(),
   });
   // ask the browser not to evict our data
   void navigator.storage?.persist?.();
   const kick = () => void engine?.sync().catch(() => undefined);
+  const onVisible = () => document.visibilityState === 'visible' && kick();
   window.addEventListener('online', kick);
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && kick());
-  setInterval(kick, 60_000);
+  document.addEventListener('visibilitychange', onVisible);
+  const timer = setInterval(kick, 60_000);
+  stopEngine = () => {
+    window.removeEventListener('online', kick);
+    document.removeEventListener('visibilitychange', onVisible);
+    clearInterval(timer);
+  };
   kick();
 }
 
-export async function wipeLocal() { await db?.delete(); db = null; adapter = null; engine = null; }
+export async function wipeLocal() { stopEngine?.(); stopEngine = null; await db?.delete(); db = null; adapter = null; engine = null; }
+
+/** B3 · The session ended but this person may sign back in: stop syncing, keep their data. */
+export function pauseEngine() { stopEngine?.(); stopEngine = null; engine = null; }
 
 /** Live query over a local entity table: UI re-renders when rows change, online or offline. */
 export function useRows<T = any>(entity: string): T[] {
