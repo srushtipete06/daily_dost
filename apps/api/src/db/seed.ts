@@ -3,10 +3,11 @@ import { resolve } from 'path';
 import { Client } from 'pg';
 import { hash } from '@node-rs/argon2';
 import { Hlc, uuidv7 } from '@simplecrm/shared';
+import { errorType } from '../common/log-sanitizer';
 
 config({ path: resolve(__dirname, '../../../../.env') });
 
-/** Demo data = the HTML demo's leads/tasks, plus one user per role (password: Demo@12345). */
+/** Demo data = the HTML demo's leads/tasks, plus one local-only user per role. */
 async function main() {
   const c = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });
   await c.connect();
@@ -69,7 +70,10 @@ async function main() {
   }
   await c.query('commit');
   void owner;
-  console.log('Seeded tenant "demo". Login: tenant=demo, password=Demo@12345, users: owner@, manager@, exec1@, exec2@, marketing@, viewer@ demo.test');
+  console.log('Seeded demo tenant and sample users; local-only login credentials are not printed.');
   await c.end();
 }
-main().catch((e) => { console.error(e); process.exit(1); });
+main().catch((e) => {
+  console.error(`Database seed failed (${errorType(e)}).`);
+  process.exit(1);
+});

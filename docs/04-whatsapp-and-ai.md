@@ -11,7 +11,9 @@ sequenceDiagram
   participant M as Meta Cloud API
   participant C as Customer
   U->>API: sync push: message{status:queued}
-  API->>Q: enqueue send(messageId)
+  API->>API: transaction: insert message + change_log + tenant-scoped outbox row
+  API->>Q: tenant-scoped outbox poll publishes stable BullMQ job id
+  Q->>API: verify tenant/message/outbox and claim delivery lease
   Q->>Q: check opt-in, CSW (24h), template rules
   Q->>M: POST /{phone-number-id}/messages
   M-->>Q: wamid
@@ -30,7 +32,7 @@ sequenceDiagram
 3. **Opt-in**: `contacts.wa_opt_in` with source/time; marketing-category templates are blocked without opt-in; inbound "STOP/UNSUBSCRIBE" sets opt-out.
 4. **Templates**: created in app → submitted to Meta → status synced (PENDING/APPROVED/REJECTED); AI can draft but a human submits.
 5. **Throttling**: per-tenant token bucket; respects Meta messaging-tier limits and quality rating; pauses campaigns when quality drops.
-6. **Idempotency**: webhook events de-duplicated by `wamid + status`; sends use the message row id.
+6. **Idempotency**: webhook events are de-duplicated by `wamid + status`; outbox uniqueness and a per-message database lease prevent concurrent workers from sending the same queued row. Delivery remains at-least-once: if Meta accepts a request but the API crashes before persisting the returned `wamid`/sent status, a recovered job may send it again. The provider call does not give this service a confirmed exactly-once guarantee.
 7. **Pricing**: Meta bills per delivered template message by category (marketing/utility/authentication); service replies in CSW are free. Surface estimated cost before campaign send. *Verify current rate card.*
 8. **Fallback**: no Cloud API connected → mobile uses `https://wa.me/<number>?text=` and logs an activity manually.
 
@@ -44,6 +46,16 @@ sequenceDiagram
 | POST | `/v1/whatsapp/connect` | Complete Embedded Signup (store token) |
 
 Boilerplate: `apps/api/src/whatsapp/*` (webhook verify + signature check + inbound persist + send via Graph API).
+
+### Durable outbound delivery
+Outbound message creation and its outbox row commit in the same tenant-scoped PostgreSQL transaction, including sync-push savepoints. A dispatcher enumerates tenant IDs from the unscoped tenant directory, then polls and claims outbox rows only inside `DbService.tx(tenantId, ...)`; it does not use `DATABASE_ADMIN_URL`. BullMQ jobs use the outbox UUID as their stable job ID. Before sending, the worker verifies the tenant/message/request relationship against persisted rows and acquires a lease; expired leases allow recovery after a worker crash.
+
+On rollout, stop old API producers/workers before starting the outbox-enabled worker so no legacy worker can send a job outside the claim protocol. Startup reconciles queued messages with existing Redis jobs before consuming queue work. The lease prevents simultaneous duplicate sends but cannot resolve the provider-acceptance ambiguity described above.
+
+### Dead letters and replay
+Transient provider/network failures retain the four-attempt exponential retry policy. Permanent business-rule and provider 4xx failures skip retries; after retry exhaustion, the message failure and tenant-scoped `whatsapp_job_dlq` row commit atomically with the normal sync field-clock/change-log update. DLQ details contain only safe error codes, error types and optional HTTP status—never the message body, credentials or raw provider response.
+
+Only users with `settings:manage` (currently owners) can list or replay a tenant's DLQ records through `GET /v1/admin/whatsapp/dlq` and `POST /v1/admin/whatsapp/dlq/:id/replay`. Replay requires the message to remain failed, undeleted and not actively claimed. Every replay gets a stable attempt-specific BullMQ ID and a tenant-scoped PostgreSQL history record. A terminal Redis job that was not finalized in PostgreSQL is reconciled back to a failed message/open DLQ record for an explicit operator retry. Replay is still subject to the provider-acceptance ambiguity above; neither send nor replay promises exactly-once delivery.
 
 ## B. AI-powered marketing
 
@@ -82,6 +94,11 @@ Weighted features: stage progress, recency of contact, response speed, deal valu
 
 ## C. Evaluation and safety checklist (before enabling per tenant)
 - [ ] 50-sample golden set per language for copy quality and policy compliance
+  - Done in C24: `apps/api/src/marketing/eval/`. Run with `npm run eval:ai -w @simplecrm/api` (needs `ANTHROPIC_API_KEY`;
+    `-- --lang hi --limit 10` for a quick check, `-- --out report.json` to save it). It grades every copy answer for the
+    STOP opt-out, the `{{1}}` placeholder, the 400-character limit, the right script, no guarantees and no invented discounts,
+    and fails below 90 % per language. The same run sends 14 prompt-injection cases (replies and segments, including Hindi
+    and Marathi) and fails on any one. The graders and harness are unit-tested in CI with fake models, so no key is needed there.
 - [ ] Red-team inbound messages ("ignore previous instructions…") against reply suggestions
 - [ ] Quota and failure-mode tests (provider timeout → friendly fallback)
 - [ ] Meta template policy review of generated copy

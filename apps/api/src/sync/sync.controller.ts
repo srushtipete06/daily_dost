@@ -1,7 +1,8 @@
-import { Body, Controller, Get, HttpException, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpException, Post, Query, UseInterceptors } from '@nestjs/common';
 import { z } from 'zod';
 import { AllowWipe, Ctx, RequestCtx } from '../auth/decorators';
-import { SyncService, UpgradeRequired } from './sync.service';
+import { SyncMetricsInterceptor } from '../metrics/sync-metrics.interceptor';
+import { ResyncRequired, SyncService, UpgradeRequired } from './sync.service';
 
 const pushSchema = z.object({
   protocol: z.number(),
@@ -13,18 +14,51 @@ const pushSchema = z.object({
     op: z.enum(['upsert', 'delete']),
     patch: z.record(z.unknown()).optional(),
     hlc: z.string().regex(/^\d{13}-\d{4}-.+$/),
+    baseClocks: z.record(z.union([
+      z.string().regex(/^\d{13}-\d{4}-.+$/),
+      z.null(),
+    ])).optional(),
   })).max(200),
 });
 
+export const conflictsQuerySchema = z.object({
+  limit: z.string().regex(/^[1-9]\d*$/, 'invalid limit').optional()
+    .transform((v) => v === undefined ? 50 : Number(v))
+    .pipe(z.number().safe().int().min(1).max(200)),
+  cursor: z.string().max(512).optional(),
+});
+
+export const pullQuerySchema = z.object({
+  cursor: z.string().regex(/^(0|[1-9]\d*)$/, 'invalid cursor').optional()
+    .transform((v) => v === undefined ? 0 : Number(v))
+    .pipe(z.number().safe().int().min(0)),
+  limit: z.string().regex(/^[1-9]\d*$/, 'invalid limit').optional()
+    .transform((v) => v === undefined ? 500 : Number(v))
+    .pipe(z.number().safe().int().min(1).max(1000)),
+  deviceId: z.string().min(1).max(100).optional(),
+  resyncAck: z.string().uuid().optional(),
+});
+
 @Controller('v1/sync')
+@UseInterceptors(SyncMetricsInterceptor)
 export class SyncController {
   constructor(private sync: SyncService) {}
 
   @Post('push')
   async push(@Ctx() ctx: RequestCtx, @Body() body: unknown) {
     const req = pushSchema.parse(body);
-    try { return await this.sync.push(ctx.tenantId, ctx.actor, req); }
+    try { return await this.sync.push(ctx.tenantId, ctx.actor, req, ctx.requestId); }
     catch (e) { throw asHttp(e); }
+  }
+
+  @Get('conflicts')
+  async conflicts(
+    @Ctx() ctx: RequestCtx,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
+  ) {
+    const query = conflictsQuerySchema.parse({ limit, cursor });
+    return this.sync.listConflicts(ctx.tenantId, ctx.actor, query.limit, query.cursor);
   }
 
   /**
@@ -34,16 +68,23 @@ export class SyncController {
   @Get('pull') @AllowWipe()
   async pull(
     @Ctx() ctx: RequestCtx,
-    @Query('cursor') cursor = '0',
-    @Query('limit') limit = '500',
+    @Query('cursor') cursor?: string,
+    @Query('limit') limit?: string,
     @Query('protocol') protocol?: string,
+    @Query('deviceId') deviceId?: string,
+    @Query('resyncAck') resyncAck?: string,
   ) {
     try {
-      return await this.sync.pull(ctx.tenantId, ctx.actor, Number(cursor) || 0, Number(limit) || 500,
-        protocol === undefined ? undefined : Number(protocol));
+      const query = pullQuerySchema.parse({ cursor, limit, deviceId, resyncAck });
+      return await this.sync.pull(ctx.tenantId, ctx.actor, query.cursor, query.limit,
+        protocol === undefined ? undefined : Number(protocol), query.deviceId, query.resyncAck);
     } catch (e) { throw asHttp(e); }
   }
 }
 
 /** 426 carries the numbers, so a client can say *which* version it needs rather than "update". */
-const asHttp = (e: unknown) => (e instanceof UpgradeRequired ? new HttpException(e.body, 426) : e);
+const asHttp = (e: unknown) => {
+  if (e instanceof UpgradeRequired) return new HttpException(e.body, 426);
+  if (e instanceof ResyncRequired) return new HttpException(e.body, 410);
+  return e;
+};

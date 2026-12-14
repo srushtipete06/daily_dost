@@ -5,6 +5,7 @@ import { envSchema, loadEnv } from './env';
 
 const base = {
   DATABASE_URL: 'postgres://u:p@localhost:5432/db',
+  REDIS_URL: 'redis://localhost:6379',
   JWT_ACCESS_SECRET: 'x'.repeat(32),
   JWT_REFRESH_SECRET: 'y'.repeat(32),
   ENCRYPTION_KEY: 'a'.repeat(64),
@@ -17,12 +18,30 @@ describe('A2 · environment validation', () => {
     expect(env.PORT).toBe(3000);
     expect(env.WA_GRAPH_VERSION).toBe('v21.0');
     expect(env.OFFLINE_SESSION_DAYS).toBe(14);
+    expect(env.SENTRY_DSN).toBeUndefined();
+  });
+
+  it('accepts an empty Sentry DSN in local environments and requires it in production', () => {
+    expect(loadEnv({ ...base, SENTRY_DSN: '' } as NodeJS.ProcessEnv).SENTRY_DSN).toBeUndefined();
+    expect(() => loadEnv({ ...base, NODE_ENV: 'production' } as NodeJS.ProcessEnv)).toThrow(/SENTRY_DSN/);
+  });
+
+  it('allows metrics access without a token locally and requires a strong token in production', () => {
+    expect(loadEnv({ ...base, METRICS_TOKEN: '' } as NodeJS.ProcessEnv).METRICS_TOKEN).toBeUndefined();
+    expect(() => loadEnv({ ...base, NODE_ENV: 'production', METRICS_TOKEN: 'short' } as NodeJS.ProcessEnv))
+      .toThrow(/METRICS_TOKEN/);
   });
 
   it('names every missing or malformed variable at once', () => {
     const bad = { ...base, ENCRYPTION_KEY: 'too-short', DATABASE_URL: undefined } as unknown as NodeJS.ProcessEnv;
     expect(() => loadEnv(bad)).toThrow(/ENCRYPTION_KEY/);
     expect(() => loadEnv(bad)).toThrow(/DATABASE_URL/);
+  });
+
+  it('requires a Redis URL with a Redis protocol', () => {
+    expect(() => loadEnv({ ...base, REDIS_URL: undefined } as unknown as NodeJS.ProcessEnv)).toThrow(/REDIS_URL/);
+    expect(() => loadEnv({ ...base, REDIS_URL: 'http://localhost:6379' } as NodeJS.ProcessEnv))
+      .toThrow(/REDIS_URL.*redis:\/\/ or rediss:\/\//);
   });
 
   it('requires an API key when the AI provider is anthropic', () => {
@@ -37,7 +56,14 @@ describe('A2 · environment validation', () => {
 
   it('A9 · refuses the log mailer in production and an http mailer with no URL', () => {
     expect(() => loadEnv({ ...base, MAILER_TRANSPORT: 'http' } as NodeJS.ProcessEnv)).toThrow(/MAILER_HTTP_URL/);
-    const prod = { ...base, NODE_ENV: 'production', WA_APP_SECRET: 's', WA_VERIFY_TOKEN: 'v' } as NodeJS.ProcessEnv;
+    const prod = {
+      ...base,
+      NODE_ENV: 'production',
+      WA_APP_SECRET: 's',
+      WA_VERIFY_TOKEN: 'v',
+      SENTRY_DSN: 'https://public@example.invalid/1',
+      METRICS_TOKEN: 'm'.repeat(32),
+    } as NodeJS.ProcessEnv;
     expect(() => loadEnv(prod)).toThrow(/MAILER_TRANSPORT/);
     expect(loadEnv({ ...prod, MAILER_TRANSPORT: 'http', MAILER_HTTP_URL: 'https://relay.test/send' } as NodeJS.ProcessEnv).MAILER_TRANSPORT).toBe('http');
   });

@@ -25,8 +25,14 @@ const importSchema = z.object({
 export class LeadsController {
   constructor(private leads: LeadsService) {}
 
-  /** A13 · Called before a lead is created, and on reconnect for rows created offline. */
-  @Post('dedupe-check') @Can('lead:read')
+  /**
+   * A13 · Called before a lead is created, and on reconnect for rows created offline.
+   *
+   * `lead:create`, not `lead:read`: the answer confirms whether a phone or email belongs to a
+   * lead and names it, which hands back exactly what A11 masks for a viewer. Anyone who cannot
+   * create a lead has no duplicate to check, so this costs nobody the warning.
+   */
+  @Post('dedupe-check') @Can('lead:create')
   dedupe(@Ctx() ctx: RequestCtx, @Body() body: unknown) {
     return this.leads.dedupeCheck(ctx.tenantId, ctx.actor, dedupeSchema.parse(body));
   }

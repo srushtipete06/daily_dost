@@ -9,6 +9,7 @@ import { card, h1, sub, t } from '../../ui/theme';
 const STATUS: Record<string, string> = {
   idle: 'Everything is synced', syncing: 'Syncing…',
   offline: 'Offline — your changes are saved on this phone', error: 'The last sync failed; it will retry',
+  upgrade: 'Update required before syncing', wiped: 'Local data cleared',
 };
 
 /** C1 · The "You" tab: who you are, what the app is doing, and the way out. */
@@ -29,6 +30,13 @@ export function SettingsScreen({ sync, onSignOut }: ScreenProps) {
         <Text style={{ fontWeight: '700', color: t.ink }}>Sync</Text>
         <Text style={{ color: t.muted }}>{STATUS[sync.status.s] ?? sync.status.s}</Text>
         {sync.status.p > 0 && <Text style={{ color: t.warn }}>{sync.status.p} change{sync.status.p === 1 ? '' : 's'} waiting</Text>}
+        {sync.progress && (
+          <Text style={{ color: t.muted }}>
+            {sync.progress.state === 'wiped'
+              ? 'Local data cleared'
+              : `Initial sync ${sync.progress.state}: ${sync.progress.rowsProcessed} changes across ${sync.progress.pagesProcessed} pages · cursor ${sync.progress.cursor}${sync.progress.resumed ? ' · resumed' : ''}`}
+          </Text>
+        )}
         <Pressable accessibilityRole="button" onPress={() => void sync.sync()} style={{ minHeight: 44, justifyContent: 'center' }}>
           <Text style={{ color: t.brand, fontWeight: '700' }}>Sync now</Text>
         </Pressable>

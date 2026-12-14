@@ -1,11 +1,11 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
-import { canOnRow, uuidv7, visibleOwnerIds, type Actor } from '@simplecrm/shared';
+import { canOnRow, LEAD_IMPORT_FIELDS, uuidv7, visibleOwnerIds, type Actor } from '@simplecrm/shared';
 import { DbService } from '../db/db.service';
 import { normalizePhone } from '../common/phone';
 import { parseCsv, toCsv } from '../common/csv';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
-import { logChange, serverInsert, serverUpdate } from '../sync/row-store';
+import { lockChangeLogTenant, serverInsert, serverUpdate } from '../sync/row-store';
 
 export interface DuplicateCandidate {
   id: string;
@@ -21,7 +21,8 @@ export interface DuplicateCandidate {
   visible: boolean;
 }
 
-export const IMPORT_FIELDS = ['name', 'company', 'phone', 'email', 'interest', 'source', 'stage', 'temp', 'valueMinor', 'note'] as const;
+/** B10: one list, shared with the web import wizard. */
+export const IMPORT_FIELDS = LEAD_IMPORT_FIELDS;
 export type ImportField = (typeof IMPORT_FIELDS)[number];
 
 export interface ImportRowReport {
@@ -88,8 +89,8 @@ export class LeadsService {
           id: r.id,
           name: visible ? r.name : 'Another user’s lead',
           company: visible ? r.company : null,
-          phone: visible ? r.phone : null,
-          email: visible ? r.email : null,
+          phone: !visible ? null : (actor.role === 'viewer' ? '[phone]' : r.phone),
+          email: !visible ? null : (actor.role === 'viewer' ? '[email]' : r.email),
           ownerId: r.owner_id,
           stage: r.stage,
           reasons,
@@ -110,6 +111,7 @@ export class LeadsService {
     if (targetId === duplicateId) throw new BadRequestException({ error: 'validation_failed', message: 'a lead cannot be merged into itself' });
 
     return this.db.tx(tenantId, async (c) => {
+      await lockChangeLogTenant(c, tenantId);
       const [target, dup] = await Promise.all([this.lockLead(c, targetId), this.lockLead(c, duplicateId)]);
       // A merge needs `lead:update` on both rows, not `lead:delete` on the duplicate. Nothing is
       // lost: the duplicate keeps its row, points at the survivor and comes back if it is restored.
@@ -128,22 +130,21 @@ export class LeadsService {
       const tags = [...new Set([...(target.tags ?? []), ...(dup.tags ?? [])])];
       if (tags.length !== (target.tags ?? []).length) fill.tags = tags;
       if (!target.wa_opt_in && dup.wa_opt_in) fill.waOptIn = true;
-      if (Object.keys(fill).length) await serverUpdate(c, tenantId, 'leads', targetId, fill);
+      if (Object.keys(fill).length) await serverUpdate(c, tenantId, 'leads', targetId, fill, actor.id);
 
       // Children follow the lead they describe.
       let moved = 0;
       for (const [table, entity] of [['notes', 'notes'], ['messages', 'messages'], ['tasks', 'tasks'], ['lead_stage_history', 'leadStageHistory']] as const) {
-        const rows = (await c.query(`select id, ${entity === 'leadStageHistory' ? 'owner_id' : entity === 'tasks' ? 'assignee_id' : entity === 'notes' ? 'author_id' : 'owner_id'} as owner from ${table} where lead_id = $1`, [duplicateId])).rows;
+        const rows = (await c.query(`select id from ${table} where lead_id = $1`, [duplicateId])).rows;
         if (!rows.length) continue;
-        await c.query(`update ${table} set lead_id = $1, updated_at = now() where lead_id = $2`, [targetId, duplicateId]);
-        for (const r of rows) await logChange(c, tenantId, entity, r.id, r.owner, r.owner);
+        for (const row of rows) await serverUpdate(c, tenantId, entity, row.id, { leadId: targetId }, actor.id);
         moved += rows.length;
       }
 
       await serverUpdate(c, tenantId, 'leads', duplicateId, {
         deletedAt: new Date().toISOString(),
         note: `Merged into ${target.name}`,
-      });
+      }, actor.id);
       await c.query(
         `insert into audit_log(tenant_id, user_id, action, target, meta) values($1,$2,'lead.merge',$3,$4)`,
         [tenantId, actor.id, targetId, JSON.stringify({ duplicateId, filled: Object.keys(fill), movedRows: moved })]);
@@ -238,7 +239,7 @@ export class LeadsService {
           interest: raw.interest || null, source: raw.source || 'Import',
           stage, temp: raw.temp || 'Warm', valueMinor, currency: settings.currency,
           note: raw.note || null, tags: [], waOptIn: false, ownerId: owner,
-        });
+        }, actor.id);
       }
 
       if (!dryRun)

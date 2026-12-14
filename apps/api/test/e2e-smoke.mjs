@@ -17,6 +17,11 @@ const hlc = (node) => `${String(Date.now()).padStart(13, '0')}-${String(ctr++).p
 const push = (token, mutations) => j('/v1/sync/push', { token, method: 'POST', body: { protocol: 1, deviceId: 'smoke', mutations } });
 const pull = async (token, cursor = 0) => (await j(`/v1/sync/pull?cursor=${cursor}&limit=1000`, { token })).body;
 const mut = (entity, rowId, patch, node = 'smoke') => ({ id: randomUUID(), entity, rowId, op: 'upsert', patch, hlc: hlc(node) });
+const basedMut = (entity, rowId, patch, clock, baseClocks) => ({
+  ...mut(entity, rowId, patch),
+  hlc: clock,
+  baseClocks,
+});
 
 const users = {};
 for (const u of ['owner', 'manager', 'exec1', 'exec2', 'marketing', 'viewer']) users[u] = await login(u);
@@ -30,6 +35,15 @@ ok(count('owner', 'leads') === 5, 'owner sees all 5 leads');
 ok(count('manager', 'leads') === 5, 'manager sees team leads (5)');
 ok(count('exec1', 'leads') === 3 && count('exec2', 'leads') === 2, 'execs see only own leads (3 / 2)');
 ok(count('viewer', 'leads') === 5 && count('viewer', 'tasks') === 0, 'viewer reads leads, no tasks');
+{
+  // Only rows that carry the field can be masked: a tombstone is `{id,_clocks}` and a lead saved
+  // without a phone has no phone key at all. Asserting over those would fail on correct behaviour.
+  const seen = pulls.viewer.changes.filter((c) => c.entity === 'leads' && !c.deleted);
+  const withPhone = seen.filter((c) => c.row.phone !== undefined);
+  const withEmail = seen.filter((c) => c.row.email !== undefined);
+  ok(withPhone.length > 0 && withPhone.every((c) => c.row.phone === '[phone]')
+    && withEmail.every((c) => c.row.email === '[email]'), 'viewer sync pull masks lead phone and email');
+}
 ok(count('exec1', 'tasks') === 3, 'exec sees only own tasks');
 
 console.log('# write permissions');
@@ -56,6 +70,85 @@ const mgrPull = await pull(users.manager.accessToken);
 const merged = mgrPull.changes.find((c) => c.row.id === e1Lead.id).row;
 ok(merged.note === 'newer' && merged.temp === 'Cold', 'older note loses, different field still merges');
 
+console.log('# A21 causal conflicts and read-only feed');
+{
+  const rowId = randomUUID();
+  const now = Date.now();
+  const createClock = `${String(now).padStart(13, '0')}-0000-device-create`;
+  const sequentialClock = `${String(now + 1).padStart(13, '0')}-0000-device-manager`;
+  const winnerClock = `${String(now + 2).padStart(13, '0')}-0000-device-exec`;
+  const loserClock = `${String(now + 1).padStart(13, '0')}-0001-device-manager`;
+  const create = basedMut('leads', rowId, { name: 'A21 conflict lead', email: 'initial@example.test' }, createClock, {
+    name: null, email: null,
+  });
+  const invalidBase = { ...mut('leads', rowId, { email: 'invalid@example.test' }), baseClocks: { email: 'bad' } };
+  ok((await push(users.exec1.accessToken, [invalidBase])).status === 400, 'malformed base clocks are rejected');
+  r = await push(users.exec1.accessToken, [create]);
+  ok(r.body.results[0].status === 'applied', 'conflict test lead is created');
+  const initialRow = (await pull(users.exec1.accessToken)).changes.find((c) => c.row.id === rowId).row;
+  const observedEmailClock = initialRow._clocks.email;
+
+  const sequential = basedMut('leads', rowId, { email: 'sequential@example.test' }, sequentialClock, {
+    email: observedEmailClock,
+  });
+  r = await push(users.manager.accessToken, [sequential]);
+  ok(r.body.results[0].status === 'applied', 'edit based on latest clock is accepted');
+
+  const incomingWinner = basedMut('leads', rowId, { email: 'winner@example.test' }, winnerClock, {
+    email: observedEmailClock,
+  });
+  r = await push(users.exec1.accessToken, [incomingWinner]);
+  ok(r.body.results[0].status === 'applied', 'stale-base incoming winner is accepted');
+
+  const incomingLoser = basedMut('leads', rowId, { email: 'loser@example.test' }, loserClock, {
+    email: observedEmailClock,
+  });
+  r = await push(users.manager.accessToken, [incomingLoser]);
+  ok(r.body.results[0].status === 'applied', 'stale-base incoming loser is handled without changing push contract');
+  r = await push(users.manager.accessToken, [incomingLoser]);
+  ok(r.body.results[0].status === 'duplicate', 'duplicate mutation does not create another conflict');
+  const forbidden = basedMut('leads', rowId, { email: 'forbidden@example.test' },
+    `${String(now + 3).padStart(13, '0')}-0000-device-exec2`, { email: observedEmailClock });
+  r = await push(users.exec2.accessToken, [forbidden]);
+  ok(r.body.results[0].reason === 'forbidden', 'unauthorized row edit is rejected before recording a conflict');
+
+  const collectConflicts = async (token) => {
+    let page = await j('/v1/sync/conflicts?limit=200', { token });
+    const items = [...(page.body.items ?? [])];
+    while (page.body.hasMore) {
+      page = await j(`/v1/sync/conflicts?limit=200&cursor=${encodeURIComponent(page.body.nextCursor)}`, { token });
+      items.push(...(page.body.items ?? []));
+    }
+    return items;
+  };
+  const ownerConflicts = (await collectConflicts(users.owner.accessToken)).filter((c) => c.rowId === rowId);
+  ok(ownerConflicts.length === 2, 'one losing value is retained for each stale-base overwrite');
+  const finalRow = (await pull(users.exec1.accessToken)).changes.find((c) => c.row.id === rowId).row;
+  ok(finalRow.email === 'winner@example.test', 'LWW winner remains the stored value');
+  const firstPage = await j('/v1/sync/conflicts?limit=1', { token: users.owner.accessToken });
+  ok(firstPage.body.items.length === 1 && firstPage.body.hasMore && firstPage.body.nextCursor,
+    'conflicts feed uses keyset pagination');
+  const displaced = ownerConflicts.find((c) => c.losingValue === 'sequential@example.test');
+  const rejected = ownerConflicts.find((c) => c.losingValue === 'loser@example.test');
+  ok(displaced?.losingActorId === users.manager.user.id && displaced.losingHlc === sequentialClock,
+    'incoming winner records the displaced value, its actor and its HLC');
+  ok(rejected?.losingActorId === users.manager.user.id && rejected.losingHlc === loserClock,
+    'incoming loser records the rejected value, its actor and its HLC');
+  ok(ownerConflicts.every((c) => Number.isFinite(Date.parse(c.timestamp))),
+    'conflict entries include server timestamps');
+
+  const viewerConflicts = (await collectConflicts(users.viewer.accessToken)).filter((c) => c.rowId === rowId);
+  ok(viewerConflicts.length === 2 && viewerConflicts.every((c) => c.losingValue === '[email]'),
+    'viewer conflict feed masks losing email values');
+  const exec2Conflicts = (await collectConflicts(users.exec2.accessToken)).filter((c) => c.rowId === rowId);
+  ok(exec2Conflicts.length === 0, 'conflict feed respects current row ownership');
+  ok((await j('/v1/sync/conflicts?limit=201', { token: users.owner.accessToken })).status === 400,
+    'conflict feed rejects out-of-range page sizes');
+  ok((await j('/v1/sync/conflicts?cursor=bad!', { token: users.owner.accessToken })).status === 400,
+    'conflict feed rejects malformed cursors');
+  ok((await j('/v1/sync/conflicts')).status === 401, 'conflict feed requires authentication');
+}
+
 console.log('# offline-created rows + reassign visibility');
 const cursor = mgrPull.nextCursor; const c1 = (await pull(users.exec1.accessToken)).nextCursor;
 const newId = randomUUID();
@@ -78,6 +171,22 @@ const mp = await pull(users.exec1.accessToken);
 const msg = mp.changes.find((c) => c.row.id === msgId)?.row;
 ok(msg?.status === 'failed' && msg?.error === 'whatsapp_not_connected' && msg?.direction === 'out', 'server sets direction/status, status change reaches client');
 ok(msg && msg._clocks.status, 'server-side change carries a field clock');
+{
+  const dlq = await j('/v1/admin/whatsapp/dlq?limit=5', { token: users.owner.accessToken });
+  ok(dlq.status === 200 && Array.isArray(dlq.body) && dlq.body.some((entry) => entry.message_id === msgId),
+    'owner can list tenant-scoped WhatsApp dead letters');
+  ok((await j('/v1/admin/whatsapp/dlq', { token: users.viewer.accessToken })).status === 403,
+    'viewer cannot list WhatsApp dead letters');
+  ok((await j('/v1/admin/whatsapp/dlq', { token: users.exec1.accessToken })).status === 403,
+    'sales exec cannot list WhatsApp dead letters');
+  const unknownDlqId = randomUUID();
+  ok((await j(`/v1/admin/whatsapp/dlq/${unknownDlqId}/replay`, {
+    token: users.owner.accessToken, method: 'POST',
+  })).status === 404, 'owner replay route validates tenant-local DLQ identity');
+  ok((await j(`/v1/admin/whatsapp/dlq/${unknownDlqId}/replay`, {
+    token: users.viewer.accessToken, method: 'POST',
+  })).status === 403, 'viewer cannot request a DLQ replay');
+}
 
 console.log('# webhook security');
 ok((await j('/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=vt&hub.challenge=123')).status === 200, 'verify handshake ok');
@@ -108,6 +217,27 @@ console.log('# stage history (A12)');
   ok(otherHist.every((c) => c.row.leadId !== lead.id), "exec2 sees no history for exec1's leads");
 }
 
+console.log('# a lead is only lost with a reason (B9)');
+{
+  const id = randomUUID();
+  const base = { name: 'Lost Probe', stage: 'New', temp: 'Warm', valueMinor: 0, currency: 'INR', tags: [], waOptIn: false, ownerId: users.exec1.user.id };
+  ok((await push(users.exec1.accessToken, [mut('leads', id, base)])).body.results?.[0]?.status === 'applied', 'a lead to lose');
+  const st = async (patch) => (await push(users.exec1.accessToken, [mut('leads', id, patch)])).body.results?.[0];
+  let r = await st({ stage: 'Lost' });
+  ok(r?.status === 'rejected' && r.reason === 'invalid', 'moving it to Lost without a reason is refused');
+  r = await st({ stage: 'Lost', lostReason: '  ' });
+  ok(r?.status === 'rejected', 'so is a blank reason');
+  ok((await push(users.exec1.accessToken, [mut('leads', randomUUID(), { ...base, stage: 'Lost' })])).body.results?.[0]?.status === 'rejected',
+    'and creating a lead straight into Lost without one');
+  r = await st({ stage: 'Lost', lostReason: 'Went with a competitor' });
+  ok(r?.status === 'applied', 'with a reason it is lost');
+  ok((await st({ lostReason: '' }))?.status === 'rejected', 'its reason cannot then be wiped');
+  ok((await st({ temp: 'Cold' }))?.status === 'applied', 'other edits to a lost lead still work');
+  const row = (await pull(users.exec1.accessToken)).changes.find((c) => c.entity === 'leads' && c.row.id === id)?.row;
+  ok(row?.stage === 'Lost' && row.lostReason === 'Went with a competitor', 'and the reason syncs to every device');
+  ok((await st({ stage: 'Proposal' }))?.status === 'applied', 'reopening it needs no reason');
+}
+
 console.log('# phone numbers in E.164 (A14)');
 {
   const id = randomUUID();
@@ -124,6 +254,58 @@ console.log('# phone numbers in E.164 (A14)');
 console.log('# REST + auth');
 const rest = await j('/v1/records/leads', { token: users.exec1.accessToken });
 ok(rest.status === 200 && Array.isArray(rest.body.items) && rest.body.items.every((l) => l.ownerId === users.exec1.user.id), 'REST list is a page, scoped to own leads');
+{
+  const validPull = await j('/v1/sync/pull?cursor=0&limit=1000&protocol=1', { token: users.owner.accessToken });
+  ok(validPull.status === 200 && typeof validPull.body.hasMore === 'boolean' && Number.isInteger(validPull.body.nextCursor),
+    'sync pull accepts the documented cursor and maximum limit');
+  ok((await j('/v1/sync/pull?cursor=-1&limit=500&protocol=1', { token: users.owner.accessToken })).status === 400,
+    'negative sync cursor is rejected');
+  ok((await j('/v1/sync/pull?cursor=1.5&limit=500&protocol=1', { token: users.owner.accessToken })).status === 400,
+    'decimal sync cursor is rejected');
+  ok((await j('/v1/sync/pull?cursor=abc&limit=500&protocol=1', { token: users.owner.accessToken })).status === 400,
+    'non-numeric sync cursor is rejected');
+  ok((await j('/v1/sync/pull?cursor=0&limit=0&protocol=1', { token: users.owner.accessToken })).status === 400,
+    'sync limit zero is rejected');
+  ok((await j('/v1/sync/pull?cursor=0&limit=1001&protocol=1', { token: users.owner.accessToken })).status === 400,
+    'sync limit above 1000 is rejected');
+}
+{
+  const viewerRest = await j('/v1/records/leads?limit=200', { token: users.viewer.accessToken });
+  ok(viewerRest.status === 200 && viewerRest.body.items.every((l) => l.phone === '[phone]' && (l.email === '[email]' || l.email == null)),
+    'viewer REST lead list masks phone and email');
+  const leadId = viewerRest.body.items[0]?.id;
+  if (leadId) {
+    const viewerGet = await j(`/v1/records/leads/${leadId}`, { token: users.viewer.accessToken });
+    ok(viewerGet.status === 200 && viewerGet.body.phone === '[phone]' && (viewerGet.body.email === '[email]' || viewerGet.body.email == null),
+      'viewer REST single-lead read masks contact fields');
+  }
+  const ownerRest = await j('/v1/records/leads?limit=200', { token: users.owner.accessToken });
+  ok(ownerRest.status === 200 && ownerRest.body.items.every((l) => l.phone !== '[phone]' && l.phone !== '[email]' ),
+    'owner REST lead list retains unmasked phone values');
+  const execRest = await j('/v1/records/leads?limit=200', { token: users.exec1.accessToken });
+  ok(execRest.status === 200 && execRest.body.items.every((l) => l.phone !== '[phone]' ),
+    'sales exec REST lead list retains unmasked phone values');
+  const marketingRest = await j('/v1/records/leads?limit=200', { token: users.marketing.accessToken });
+  ok(marketingRest.status === 200 && marketingRest.body.items.every((l) => l.phone !== '[phone]' ),
+    'marketing manager REST lead list retains unmasked phone values');
+}
+{
+  const audit = await j('/v1/admin/audit?limit=2', { token: users.owner.accessToken });
+  ok(audit.status === 200 && Array.isArray(audit.body.items) && typeof audit.body.hasMore === 'boolean',
+    'owner can read a paginated tenant audit page');
+  ok((await j('/v1/admin/audit?limit=201', { token: users.owner.accessToken })).status === 400,
+    'audit limit outside 1–200 is rejected');
+  ok((await j('/v1/admin/audit?cursor=not-valid', { token: users.owner.accessToken })).status === 400,
+    'malformed audit cursor is rejected');
+  ok((await j('/v1/admin/audit', { token: users.viewer.accessToken })).status === 403,
+    'viewer cannot read the audit log');
+  ok((await j('/v1/admin/audit', { token: users.exec1.accessToken })).status === 403,
+    'sales exec cannot read the audit log');
+  if (audit.status === 200 && audit.body.nextCursor) {
+    const next = await j(`/v1/admin/audit?limit=2&cursor=${encodeURIComponent(audit.body.nextCursor)}`, { token: users.owner.accessToken });
+    ok(next.status === 200 && Array.isArray(next.body.items), 'a valid audit cursor returns the next page');
+  }
+}
 ok((await j('/v1/admin/users', { token: users.exec1.accessToken })).status === 403, 'exec cannot list users (RBAC)');
 ok((await j('/v1/admin/users', { token: users.owner.accessToken })).status === 200, 'owner can list users');
 ok((await j('/v1/sync/pull')).status === 401, 'no token => 401');
@@ -184,6 +366,12 @@ const dupeA = randomUUID();
   const masked = d.body.candidates?.[0];
   ok(!!masked && masked.visible === false, "another exec is still warned about a lead they cannot see");
   ok(masked?.phone === null && masked?.company === null, 'but is shown none of its details');
+
+  // A11 · masking the phone in this answer is pointless while the answer itself confirms the
+  // number: `reasons: ['phone']` plus a name is the mapping a viewer must not have. A viewer
+  // cannot create a lead, so they have no duplicate to check.
+  ok((await check(users.viewer.accessToken, { phone: '+919876500001' })).status === 403,
+    'a viewer cannot use duplicate detection as a phone-number oracle');
 
   const dupeB = randomUUID();
   await push(users.exec1.accessToken, [mut('leads', dupeB, { name: 'Ravi Kumar', email: 'ravi@kumarsteel.test', stage: 'New', temp: 'Hot', valueMinor: 250000, currency: 'INR', tags: ['expo'], waOptIn: true, ownerId: users.exec1.user.id })]);
@@ -298,6 +486,9 @@ console.log('# role x endpoint matrix (A29)');
     ['POST   /v1/admin/users/:id/invite',     'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/invite` }],
     ['POST   /v1/admin/users/:id/deactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/deactivate`, b: {} }],
     ['POST   /v1/admin/users/:id/reactivate', 'y - - - -', { m: 'POST', p: `/v1/admin/users/${nowhere}/reactivate` }],
+    ['GET    /v1/devices',              'y y y y y', { m: 'GET',   p: '/v1/devices' }],
+    ['GET    /v1/devices?all=1',        'y - - - -', { m: 'GET',   p: '/v1/devices?all=1' }],
+    ['POST   /v1/devices/:id/revoke',   'y y y y y', { m: 'POST',  p: `/v1/devices/${nowhere}/revoke` }],
     ['GET    /v1/records/leads',        'y y y y y', { m: 'GET',   p: '/v1/records/leads' }],
     ['GET    /v1/records/tasks',        'y y y y -', { m: 'GET',   p: '/v1/records/tasks', deny: 404 }],
     ['GET    /v1/records/notes',        'y y y y -', { m: 'GET',   p: '/v1/records/notes', deny: 404 }],
@@ -305,12 +496,16 @@ console.log('# role x endpoint matrix (A29)');
     ['POST   /v1/records/leads',        'y y y - -', { m: 'POST',  p: '/v1/records/leads', b: { name: 'Matrix probe', stage: 'New', temp: 'Warm', valueMinor: 0, currency: 'INR', tags: [], waOptIn: false }, deny: 'reason' }],
     ['PATCH  /v1/records/leads/:id',    'y y - - -', { m: 'PATCH', p: `/v1/records/leads/${othersLead}`, b: { note: 'matrix probe' }, deny: 'reason' }],
     ['DELETE /v1/records/leads/:id',    'y - - - -', { m: 'DELETE', p: `/v1/records/leads/${nowhere}`, deny: 'reason' }],
-    ['POST   /v1/leads/dedupe-check',   'y y y y y', { m: 'POST',  p: '/v1/leads/dedupe-check', b: { phone: '+919000000001' } }],
+    ['POST   /v1/leads/dedupe-check',   'y y y - -', { m: 'POST',  p: '/v1/leads/dedupe-check', b: { phone: '+919000000001' } }],
+    ['GET    /v1/admin/audit',          'y - - - -', { m: 'GET',   p: '/v1/admin/audit?limit=1' }],
+    ['PATCH  /v1/admin/users/:id/role', 'y - - - -', { m: 'PATCH', p: `/v1/admin/users/${nowhere}/role`, b: { role: 'viewer' } }],
     ['POST   /v1/leads/:id/merge',      'y y y - -', { m: 'POST',  p: `/v1/leads/${nowhere}/merge`, b: { duplicateId: randomUUID() } }],
     ['POST   /v1/leads/import',         'y y y - -', { m: 'POST',  p: '/v1/leads/import', b: { csv: 'x', mapping: {} } }],
     ['GET    /v1/leads/export',         'y y - y -', { m: 'GET',   p: '/v1/leads/export' }],
     ['POST   /v1/marketing/ai/copy',    'y - - y -', { m: 'POST',  p: '/v1/marketing/ai/copy', b: {} }],
     ['POST   /v1/marketing/ai/segment', 'y y y y -', { m: 'POST',  p: '/v1/marketing/ai/segment', b: {} }],
+    ['GET    /v1/marketing/ai/usage',   'y y y y -', { m: 'GET',   p: '/v1/marketing/ai/usage' }],
+    ['POST   /v1/marketing/ai/next-action', 'y y y y y', { m: 'POST', p: '/v1/marketing/ai/next-action', b: { leadId: nowhere } }],
     ['POST   /v1/whatsapp/connect',     'y - - - -', { m: 'POST',  p: '/v1/whatsapp/connect', b: {} }],
     ['POST   /v1/sync/push',            'y y y y y', { m: 'POST',  p: '/v1/sync/push', b: { protocol: 1, deviceId: 'matrix', mutations: [] } }],
   ];
@@ -361,6 +556,28 @@ console.log('# notes and messages follow the lead, not their author (A8)');
   ok(w.body.results[0].reason === 'forbidden', 'the old owner can no longer write notes on that lead');
 
   await push(users.manager.accessToken, [mut('leads', lead.id, { ownerId: users.exec1.user.id })]);
+}
+
+console.log('# next best action and AI metering (C21, C23)');
+{
+  // CI runs with AI_PROVIDER=none, so this proves the path every workspace takes when AI is off,
+  // out of quota or down: the rules answer, with the reason, and nothing is charged.
+  const id = randomUUID();
+  await push(users.exec1.accessToken, [mut('leads', id, { name: 'NBA Probe', stage: 'New', temp: 'Hot', valueMinor: 0, currency: 'INR', tags: [], waOptIn: false, ownerId: users.exec1.user.id })]);
+  const before = (await j('/v1/marketing/ai/usage', { token: users.owner.accessToken })).body;
+  const r = await j('/v1/marketing/ai/next-action', { token: users.exec1.accessToken, method: 'POST', body: { leadId: id } });
+  ok(r.status === 201 && r.body.source === 'rules' && r.body.fallback === 'ai_disabled', 'with AI off, next best action still answers, from the rules, saying why');
+  ok(r.body.suggestions?.length > 0 && r.body.suggestions.length <= 3, 'with one to three suggestions');
+  ok(r.body.suggestions?.every((x) => x.why && x.signal) && r.body.suggestions.some((x) => x.signal === 'no_next_action'),
+    'each citing the signal it rests on (this lead has no next step written down)');
+  ok(r.body.signals?.stage === 'New' && r.body.signals.daysSinceContact === null, 'and the signals it used are returned');
+  ok((await j('/v1/marketing/ai/next-action', { token: users.exec2.accessToken, method: 'POST', body: { leadId: id } })).status === 403,
+    "a rep cannot ask about a teammate's lead");
+  const after = (await j('/v1/marketing/ai/usage', { token: users.owner.accessToken })).body;
+  ok(after.enabled === true && typeof after.quota === 'number' && after.used === before.used, 'a failed AI call is metered but does not use quota');
+  const nba = after.byFeature?.find((f) => f.feature === 'next_action');
+  ok(nba && nba.failures >= 1 && nba.runs === 0, 'usage shows it per feature, as a failure');
+  ok(after.remaining === Math.max(0, after.quota - after.used) && after.resetsAt && after.models?.small, 'with what is left, when it resets and which models run');
 }
 
 console.log('# protocol negotiation (A19)');
@@ -416,6 +633,50 @@ console.log('# keyset pagination, filter, sort and search (A30)');
   const mine = await j('/v1/records/leads?limit=200', { token: users.exec1.accessToken });
   ok(mine.body.items.every((l) => l.ownerId === users.exec1.user.id), 'a page is scoped exactly like a pull');
   ok((await j('/v1/records/tasks?limit=5', { token: users.viewer.accessToken })).status === 404, 'no read permission: the entity is not revealed');
+}
+
+console.log('# the audit log records what people ask about afterwards (A6)');
+{
+  const probeLead = randomUUID();
+  await push(users.exec1.accessToken, [mut('leads', probeLead, { name: 'Audit Probe', stage: 'New', temp: 'Warm', valueMinor: 0, currency: 'INR', tags: [], waOptIn: false, ownerId: users.exec1.user.id })]);
+  await push(users.manager.accessToken, [mut('leads', probeLead, { ownerId: users.exec2.user.id })]);
+  await push(users.owner.accessToken, [{ id: randomUUID(), entity: 'leads', rowId: probeLead, op: 'delete', hlc: hlc('smoke') }]);
+
+  const page = await j('/v1/admin/audit?limit=200', { token: users.owner.accessToken });
+  const forProbe = (page.body.items ?? []).filter((a) => a.target === probeLead);
+  ok(forProbe.some((a) => a.action === 'lead.reassign' && a.metadata?.from === users.exec1.user.id && a.metadata?.to === users.exec2.user.id),
+    'a reassignment is on the record, naming both owners');
+  ok(forProbe.some((a) => a.action === 'lead.delete'), 'so is a delete');
+  ok((page.body.items ?? []).some((a) => a.action === 'login' && a.metadata?.deviceId === 'smoke'),
+    'and a login still says which device it came from');
+}
+
+console.log('# a role change is audited, and the device starts over (A6 + A11)');
+{
+  const probe = users.exec2;
+  const demote = await j(`/v1/admin/users/${probe.user.id}/role`, { token: users.owner.accessToken, method: 'PATCH', body: { role: 'viewer' } });
+  ok(demote.status === 200 && demote.body.changed === true, 'the owner demotes an exec to viewer');
+  ok((await j(`/v1/admin/users/${probe.user.id}/role`, { token: users.exec1.accessToken, method: 'PATCH', body: { role: 'owner' } })).status === 403,
+    'a sales exec cannot hand out roles');
+
+  const audit = await j('/v1/admin/audit?limit=50', { token: users.owner.accessToken });
+  ok((audit.body.items ?? []).some((a) => a.action === 'user.role_change' && a.target === probe.user.id
+    && a.metadata?.from === 'sales_exec' && a.metadata?.to === 'viewer'), 'the change is on the record, from and to');
+
+  // A11 is applied as rows leave the server, so the rows already on the device have to go.
+  const wiped = await j('/v1/sync/pull?cursor=0&limit=50', { token: probe.accessToken });
+  ok(wiped.status === 200 && wiped.body.wipe === true && wiped.body.changes.length === 0,
+    'their next pull tells the device to drop what it holds');
+  const again = await pull(probe.accessToken);
+  ok(!again.wipe && again.changes.some((c) => c.entity === 'leads'), 'the pull after that re-sends the data');
+  const leads = again.changes.filter((c) => c.entity === 'leads' && !c.deleted && c.row.phone !== undefined);
+  ok(leads.length > 0 && leads.every((c) => c.row.phone === '[phone]'), 'this time with the contact details masked');
+
+  const restored = await j(`/v1/admin/users/${probe.user.id}/role`, { token: users.owner.accessToken, method: 'PATCH', body: { role: 'sales_exec' } });
+  ok(restored.status === 200 && restored.body.changed === true, 'and the owner can put the role back');
+  // Consume the flag the restore set, so the suite leaves the demo workspace as it found it.
+  ok((await j('/v1/sync/pull?cursor=0&limit=1', { token: probe.accessToken })).body.wipe === true,
+    'which starts their device over again, the other way');
 }
 
 console.log('# user lifecycle: invite, reset, deactivate + wipe, reactivate (A9)');
@@ -496,6 +757,8 @@ console.log('# user lifecycle: invite, reset, deactivate + wipe, reactivate (A9)
   ok(meAfter.status === 401 && meAfter.body.error === 'user_disabled' && meAfter.body.wipe === true, 'their next request is refused, saying a wipe is due');
   const wiped = await j('/v1/sync/pull?cursor=0&limit=1000', { token: access });
   ok(wiped.status === 200 && wiped.body.wipe === true && wiped.body.changes.length === 0, 'their next sync pull carries the wipe order and no data');
+  ok((await j('/v1/sync/pull?cursor=0&limit=1000', { token: access })).body.wipe === true,
+    'and keeps carrying it, so their second device is wiped too (a role-change wipe is cleared on first pull; this one is not)');
   ok((await push(access, [])).status === 401, 'they can no longer push');
   const rf = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: refresh } });
   ok(rf.status === 401 && rf.body.error === 'user_disabled' && rf.body.wipe === true, 'a refresh after expiry says the same, so an offline device still wipes');
@@ -508,6 +771,67 @@ console.log('# user lifecycle: invite, reset, deactivate + wipe, reactivate (A9)
   ok(me.status === 201, 'a reactivated user signs in with their password');
   const back = await j('/v1/sync/pull?cursor=0&limit=1000', { token: me.body.accessToken });
   ok(back.status === 200 && !back.body.wipe, 'and syncs normally again');
+}
+
+console.log('# device registry and the offline window (A10)');
+{
+  const DEV = `web-smoke-a10-${Date.now()}`;
+  const signIn = (who, deviceId) => j('/v1/auth/login', { method: 'POST', body: { tenant: 'demo', email: `${who}@demo.test`, password: PW, deviceId } });
+  const pushAs = (token, deviceId, mutations) => j('/v1/sync/push', { token, method: 'POST', body: { protocol: 1, deviceId, mutations } });
+  let a = await signIn('exec1', DEV);
+  ok(a.status === 201, 'exec1 signs in on a new device');
+  const mine = await j('/v1/devices', { token: a.body.accessToken });
+  const dev = mine.body.find?.((d) => d.deviceId === DEV);
+  ok(mine.status === 200 && dev && dev.platform === 'web' && dev.userId === users.exec1.user.id, 'the device is registered on sign-in');
+  ok(dev && Math.abs(new Date(dev.offlineUntil) - Date.now() - 14 * 86_400_000) < 120_000, 'and may stay offline for the tenant window (14 days)');
+  ok(mine.body.every((d) => d.userId === users.exec1.user.id), 'a user lists only their own devices');
+  ok((await j(`/v1/devices?userId=${users.exec2.user.id}`, { token: a.body.accessToken })).status === 403, "an exec cannot list a teammate's devices");
+  const everyone = await j('/v1/devices?all=1', { token: users.owner.accessToken });
+  ok(everyone.status === 200 && everyone.body.some((d) => d.deviceId === DEV), 'an owner can list everyone’s');
+  ok((await j(`/v1/devices/${dev?.id}/revoke`, { token: users.exec2.accessToken, method: 'POST' })).status === 403, "an exec cannot revoke a teammate's device");
+
+  // The offline window, end to end. The suite cannot wait 14 days, so it moves the device's last
+  // online sign-in back 20 days through the app's own (RLS-bound) database role, then refreshes.
+  const url = process.env.DATABASE_URL;
+  if (!url) console.log('  SKIP lapse checks: DATABASE_URL is not set');
+  else {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: url });
+    await db.connect();
+    await db.query('begin');
+    await db.query(`select set_config('app.tenant_id', $1, true)`, [users.exec1.user.tenantId]);
+    const moved = await db.query(`update devices set online_auth_at = now() - interval '20 days' where device_id = $1`, [DEV]);
+    await db.query('commit'); await db.end();
+    ok(moved.rowCount === 1, 'test setup: the device last signed in online 20 days ago');
+
+    const r = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: a.body.refreshToken, deviceId: DEV } });
+    ok(r.status === 201, 'it reaches the server and refreshes');
+    const at = (msAgo) => `${String(Date.now() - msAgo).padStart(13, '0')}-0000-a10`;
+    const lead = (await pull(r.body.accessToken)).changes.find((c) => c.entity === 'leads' && c.row.ownerId === users.exec1.user.id)?.row;
+    const m = (msAgo, note) => ({ id: randomUUID(), entity: 'leads', rowId: lead.id, op: 'upsert', patch: { note }, hlc: at(msAgo) });
+    const res = await pushAs(r.body.accessToken, DEV, [m(16 * 86_400_000, 'inside the window'), m(3 * 86_400_000, 'after it lapsed'), m(0, 'after signing in again')]);
+    const st = res.body.results?.map((x) => x.reason ?? x.status);
+    ok(st?.[0] === 'applied', 'a change made inside the window is accepted, however late it arrives');
+    ok(st?.[1] === 'offline_expired', 'a change made after the window lapsed is refused as offline_expired');
+    ok(st?.[2] === 'applied', 'a change made after signing in again is accepted');
+    ok((await pushAs(r.body.accessToken, `web-other-${Date.now()}`, [m(3 * 86_400_000, 'other device')])).body.results?.[0]?.status === 'applied',
+      "the lapse belongs to the device, not the user: another device's change from that time is accepted");
+    a = r;
+  }
+
+  console.log('#   revoke one device');
+  const other = await signIn('exec1', `web-smoke-a10-other-${Date.now()}`);
+  const self = await j(`/v1/devices/${dev.id}/revoke`, { token: a.body.accessToken, method: 'POST' });
+  ok(self.status === 201, 'a user can sign one of their own devices out');
+  const rr = await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: a.body.refreshToken, deviceId: DEV } });
+  ok(rr.status === 401 && rr.body.error === 'device_revoked', 'its next refresh is refused as device_revoked, not as reuse');
+  ok((await pushAs(a.body.accessToken, DEV, [])).status === 401, 'and so is its next push');
+  ok((await j('/v1/auth/refresh', { method: 'POST', body: { refreshToken: other.body.refreshToken } })).status === 201,
+    "the user's other device keeps its session");
+  const back = await signIn('exec1', DEV);
+  ok(back.status === 201 && (await pushAs(back.body.accessToken, DEV, [])).status === 201, 'signing in with the password admits the device again');
+  const byOwner = await j(`/v1/devices/${dev.id}/revoke`, { token: users.owner.accessToken, method: 'POST' });
+  ok(byOwner.status === 201, "an owner can revoke anyone's device");
 }
 
 console.log(failed ? `\n${failed} of ${total} checks FAILED` : `\nALL PASSED (${total} checks)`);

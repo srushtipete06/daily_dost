@@ -12,23 +12,41 @@ export const DEFAULT_STAGES = ['New', 'Talking', 'Interested', 'Proposal', 'Nego
 export const OPEN_STAGES = DEFAULT_STAGES.filter((s) => s !== 'Won' && s !== 'Lost');
 export const TEMPERATURES = ['Hot', 'Warm', 'Cold'] as const;
 
+/**
+ * B6 · The messages here are the ones people read. The server returns them in a 400's `issues`
+ * and the web form shows them under each field (lead-form.ts), so both say the same thing.
+ */
+export const LEAD_MESSAGES = {
+  name: 'Enter a name.',
+  nameLong: 'A name can be at most 200 characters.',
+  phone: 'Enter a phone number: 6 to 20 digits, with + ( ) - and spaces allowed.',
+  email: 'Enter an email address like name@example.com.',
+  stage: 'Choose a stage.',
+  value: 'Enter an amount of zero or more, like 150000.',
+  currency: 'Use a three-letter currency code, like INR.',
+  nextActionAt: 'Enter a date and time for the next action.',
+  tag: 'A tag can be at most 40 characters.',
+  tags: 'A lead can have at most 30 tags.',
+  long: (n: number) => `This can be at most ${n} characters.`,
+} as const;
+
 export const leadPatchSchema = z
   .object({
-    name: z.string().trim().min(1).max(200),
-    company: z.string().max(200).nullable(),
-    phone: z.string().regex(/^\+?[0-9 ()-]{6,20}$/).nullable(), // normalise to E.164 server-side
-    email: z.string().email().nullable(),
-    interest: z.string().max(300).nullable(),
-    source: z.string().max(80).nullable(),
-    stage: z.string().trim().min(1).max(40), // membership checked against the tenant's stages, server-side
+    name: z.string().trim().min(1, LEAD_MESSAGES.name).max(200, LEAD_MESSAGES.nameLong),
+    company: z.string().max(200, LEAD_MESSAGES.long(200)).nullable(),
+    phone: z.string().regex(/^\+?[0-9 ()-]{6,20}$/, LEAD_MESSAGES.phone).nullable(), // normalise to E.164 server-side
+    email: z.string().email(LEAD_MESSAGES.email).nullable(),
+    interest: z.string().max(300, LEAD_MESSAGES.long(300)).nullable(),
+    source: z.string().max(80, LEAD_MESSAGES.long(80)).nullable(),
+    stage: z.string().trim().min(1, LEAD_MESSAGES.stage).max(40), // membership checked against the tenant's stages, server-side
     temp: z.enum(TEMPERATURES),
-    valueMinor: z.number().int().nonnegative(), // paise/cents
-    currency: z.string().length(3),
-    nextAction: z.string().max(300).nullable(),
-    nextActionAt: z.string().datetime().nullable(),
-    note: z.string().max(5000).nullable(),
-    lostReason: z.string().max(300).nullable(),
-    tags: z.array(z.string().max(40)).max(30),
+    valueMinor: z.number({ invalid_type_error: LEAD_MESSAGES.value }).int(LEAD_MESSAGES.value).nonnegative(LEAD_MESSAGES.value), // paise/cents
+    currency: z.string().length(3, LEAD_MESSAGES.currency),
+    nextAction: z.string().max(300, LEAD_MESSAGES.long(300)).nullable(),
+    nextActionAt: z.string().datetime(LEAD_MESSAGES.nextActionAt).nullable(),
+    note: z.string().max(5000, LEAD_MESSAGES.long(5000)).nullable(),
+    lostReason: z.string().max(300, LEAD_MESSAGES.long(300)).nullable(),
+    tags: z.array(z.string().max(40, LEAD_MESSAGES.tag)).max(30, LEAD_MESSAGES.tags),
     waOptIn: z.boolean(),
     ownerId: z.string().uuid(),
     deletedAt: z.string().datetime().nullable(),

@@ -29,9 +29,10 @@ the entity schemas, the merge logic. The server enforces them; clients use them 
 
 | Branch | State | Contains | Action needed |
 |---|---|---|---|
-| `main` | CI green | S1 foundation + all of S2 | — |
+| `main` | CI green | S1 + all of S2 + S3 part (A8 A19 A30) + A6 A11 | — |
 | `s2/stages-dedupe-teams` | merged (PR #2) | S2: A16 A13 A15 A7 A29 C1 C11 | — |
-| `s3/visibility-pagination-comms` | **PR #3 open, CI green** | S3 part: A8 A19 A30, plus migration `0003` | Finish the rest of S3 on top of it, or merge it as it stands — see §5 |
+| `s3/visibility-pagination-comms` | merged (PR #3) | S3 part: A8 A19 A30, plus migration `0003` | — |
+| `Dev1/a6-a11-audit-masking` | PR #4 merged; **PR #5 open, CI green** | A6 audit read API and A11 viewer masking; #5 is the code review's remaining fixes | Review and merge #5 — see §2.5 |
 
 ### 2.2 Delivered in S1 (on `main`)
 
@@ -65,7 +66,7 @@ every role; a caller with no write permission learned whether their payload pars
 > **Correction to §11 of the plan:** the duplicate warning added to the web lead form is part of **B6** (lead form),
 > not B28 (web performance pass). B6 is still open for its remaining field work.
 
-### 2.4 Three of eight S3 tasks (PR #3, CI green)
+### 2.4 Three of eight S3 tasks (merged, PR #3)
 
 | Task | What it is |
 |---|---|
@@ -74,12 +75,44 @@ every role; a caller with no write permission learned whether their payload pars
 | A30 | The records list is a keyset page with allow-listed filter, sort and search |
 
 Migration `0003` has been applied to a fresh database and the suite passes: **132 black-box checks** (22 of them
-new) and **18 RLS checks**. The remaining five S3 tasks are unstarted — see §5 and §6.
+new) and **18 RLS checks**. The remaining five S3 tasks — A9, C2, C16, C18, C20 — are unstarted; see §5 and §6.
 
-### 2.5 Budget
+### 2.5 A6 and A11 (PR #4 merged, PR #5 open)
 
-260 ideal-dev-days planned, **44 delivered** (S1 17 d, S2 20 d, S3 part 7 d), **216 remaining**
-(Dev 1 64, Dev 2 73, Dev 3 72, plus the 7 d of S3 now verified and in review). At ~7.4 effective
+| Task | What it is |
+|---|---|
+| A6 | `GET /v1/admin/audit` — an owner-only keyset page over the audit log; coverage of deletes, reassignments and permission changes; the log is append-only for the application role |
+| A11 | Phone and email are masked to `[phone]` / `[email]` for a viewer, on every read path: sync pull, the records list and a single-lead read |
+
+PR #4 shipped the read API and the masking. A code review of it found eight things; the two that
+blocked merge went in before it merged, and the rest are in **PR #5**:
+
+- **The duplicate check was a phone-number oracle.** `POST /v1/leads/dedupe-check` answered a
+  viewer's "does this number exist?" with the lead's name, company, owner and stage, which is the
+  mapping A11 removes — masking the phone in the reply changes nothing for a caller who typed the
+  number. It now needs `lead:create`, which a viewer and a marketing manager do not have. Both
+  clients already gate the entry points on that permission, so nobody loses the warning.
+- **The audit log was writable by the application role.** Migration `0001` granted it
+  `update, delete` on every table. Migration `0005` revokes them on `audit_log`: the application
+  appends and reads, and changing a row takes a migration. The RLS suite proves it.
+- **A6's coverage half was missing.** Nothing recorded a lead delete, a reassignment or a
+  permission change. All three are written now — the first two in `applyMutation`, where sync and
+  REST both pass, and the third by a new `PATCH /v1/admin/users/:id/role`.
+- **Masking had no way to take effect.** It is applied as rows leave the server, so a demoted rep
+  kept every lead's real phone number in their local database and a promoted one kept seeing
+  `[phone]`. A role change now flags that user for the remote wipe A9 already built, and pull
+  clears the flag as it hands it over.
+- **Redaction was destroying the log's own ids.** `redact`'s phone pattern matches a quarter of all
+  UUIDs, because a UUID's hyphens count as separators:
+  `f1dc8909-959d-4aca-ac72-782084c7af2c` came back as `f1dc8909-959d-4aca-ac[phone]c7af2c`. An id
+  now passes through whole. `redact` itself is unchanged — see §9.
+- Smaller: login rows keep their device id instead of coming back empty, the audit index is built
+  `concurrently`, and the new routes joined the role × endpoint matrix.
+
+### 2.6 Budget
+
+260 ideal-dev-days planned, **48 delivered** (S1 17 d, S2 20 d, S3 part 7 d, A6 + A11 4 d), **212 remaining**
+(Dev 1 60, Dev 2 73, Dev 3 72, less PR #5 which is in review). At ~7.4 effective
 days per developer per sprint that is S3–S13, MVP gate still at S8, provided the external blockers in §7 are
 started now rather than when their sprint arrives.
 
@@ -210,8 +243,8 @@ service container, and `mobile typecheck`.
 
 ## 5 · The S3 branch
 
-`s3/visibility-pagination-comms` — [PR #3](https://github.com/dhanashreee194/daily_dost/pull/3), CI green. It
-crosses module lines, which is why it should merge early rather than be sat on.
+`s3/visibility-pagination-comms` — [PR #3](https://github.com/dhanashreee194/daily_dost/pull/3), **merged**. It
+is on `main`; this section stays because what it changed affects everyone's tickets.
 
 **What is in it**
 
@@ -235,10 +268,10 @@ microsecond was skipped: a walk in pages of two returned 12 of 15 leads. The cur
 prints it, and the suite walks the list two rows at a time and asserts the pages tile it exactly. Seeded rows
 share a timestamp, which is why a 15-row demo workspace caught what a hand test on live data would not have.
 
-**What is left on this branch**
+**What is left of S3**
 
-Nothing blocking: it can merge as it stands. The five unstarted S3 tasks (A9, C2, C16, C18, C20) are §6's
-"next" rows and can be built on top of it or after it merges.
+Five tasks — A9, C2, C16, C18, C20 — are unstarted and are §6's "next" rows; A6 and A11 (§2.5) were
+pulled forward out of S3 and S6 and are on `main`, with the review's remaining fixes in PR #5.
 
 **Risk to watch:** A8 changes who can see existing rows. On a real deployment the migration's re-log makes every
 client re-pull affected notes and messages; on a large tenant that is a burst of change-log rows. Worth a look at
@@ -251,17 +284,17 @@ client re-pull affected notes and messages; on a large tenant that is a burst of
 Status column: **next** = start here, **open** = not started, **blocked** = waiting on something in §7.
 Days are the plan's ideal-day estimates.
 
-### 6.1 Dev 1 · Platform, sync & release — 64 d remaining
+### 6.1 Dev 1 · Platform, sync & release — 60 d remaining
 
 Owns M0, M2, M3, M7, M12, M13, M15. The through-line: the sync engine and everything that proves the system is
 safe to run.
 
 | # | Task | d | Sprint | Status | Notes |
 |---|---|---|---|---|---|
-| A8 A19 A30 | ~~land the S3 branch~~ | 7 | S3 | done | PR #3, verified against a real database (§5) |
-| A6 | Audit log coverage + `GET /v1/admin/audit` paged | 2 | S3 | **next** | rows are already written by settings, merge, import and export; the read API is missing |
-| A11 | Field-level masking (phone/email for viewer) | 2 | S6 | open | A13's dedupe already masks; reuse that shape |
-| A20 | Initial-sync paging, 100 k rows < 60 s | 3 | S4 | open | |
+| A8 A19 A30 | ~~land the S3 branch~~ | 7 | S3 | done | PR #3, merged; verified against a real database (§5) |
+| A6 | ~~Audit log coverage + `GET /v1/admin/audit` paged~~ | 2 | S3 | done | PR #4 merged; coverage, append-only and the id fix in PR #5 (§2.5) |
+| A11 | ~~Field-level masking (phone/email for viewer)~~ | 2 | S6 | done | PR #4 merged; the dedupe oracle and the wipe-on-role-change in PR #5 (§2.5) |
+| A20 | Initial-sync paging, 100 k rows < 60 s | 3 | S4 | **next** | |
 | A21 | Conflict records + conflicts feed | 2 | S5 | open | pairs with B4 |
 | A22 | `change_log` compaction and per-tenant resync | 3 | S11 | open | pull this forward if a pilot tenant has volume (see §5) |
 | A23 | 3-device convergence property test (`fast-check`) | 3 | S4 | open | joint with Dev 2 and Dev 3 |
@@ -270,14 +303,15 @@ safe to run.
 | A5 | Prometheus metrics + sync-health counters | 2 | S9 | open | |
 | A28 | Release pipeline: API image, web deploy, migration gate | 3 | S6 | open | |
 | B4 | Sync UX: offline/syncing/pending/error/conflict, rejection inbox | 3 | S5 | open | the engine already emits an `upgrade` state nothing renders yet |
-| C8 | Mobile sync UX, wipe on deactivation, initial-sync progress | 2 | S6 | open | the server side of wipe is in the S3 branch |
+| C8 | Mobile sync UX, wipe on deactivation, initial-sync progress | 2 | S6 | open | the server side is on `main`; a role change sets the same flag (PR #5), so the client has two reasons to wipe |
 | B23 A32 A33 | Desktop shell, signed installers, test matrix | 9 | S7–S8 | blocked | code-signing certificates must be ordered now |
 | C7 C29 | Push registration and scheduled jobs | 5 | S10–S13 | open | |
 | A31 B19 B20 B21 C30 | i18n and accessibility | 10 | S9–S13 | open | a missing key must fail the build |
 | A25 A26 A27 B22 B29 B30 C10 | Security, load, backups, Playwright, launch | 17 | S8–S13 | open | |
 
-**Start with:** A6 — the audit rows exist and nobody can read them, which is the kind of gap a customer finds
-first. A21 and B4 pair well after it: the sync engine can already reach an `upgrade` state no client renders.
+**Start with:** A20 — A23 and A24 sit in the same sprint and the three are the last of the sync engine's
+unproven claims. After them, B4: the engine can now reach two states no client renders, `upgrade` (A19) and the
+remote wipe (A9, and a role change — §2.5).
 
 ### 6.2 Dev 2 · Clients, leads & AI — 73 d remaining
 
@@ -285,14 +319,14 @@ Owns M14 (done), M1, M4b, M4c, M4d, M8c, M10.
 
 | # | Task | d | Sprint | Status | Notes |
 |---|---|---|---|---|---|
-| A9 | User lifecycle: invite, password reset, deactivate + remote wipe, email adapter | 4 | S3 | **in review** | branch `s3/a9-user-lifecycle`; no web screens for accept/reset yet |
-| C2 | Mobile auth hardening: refresh rotation, SecureStore, biometric/PIN, offline session | 3 | S3 | **in review** | branch `s3/c2-mobile-auth` (on A9); not yet tried on a device |
-| A10 | Device registry + offline-session enforcement | 3 | S5 | open | |
-| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | open | |
+| A9 | User lifecycle: invite, password reset, deactivate + remote wipe, email adapter | 4 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no web screens for accept/reset yet; a deactivation wipe stays set so every device gets it, a role-change wipe is still cleared on the first pull |
+| C2 | Mobile auth hardening: refresh rotation, SecureStore, biometric/PIN, offline session | 3 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; not yet tried on a device |
+| A10 | Device registry + offline-session enforcement | 3 | S5 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no screens yet |
+| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | **in review** | branch `Dev2/b3-web-session-hardening`; token review in 06 |
 | B25 | Desktop app lock (PIN) + encrypted local store key | 2 | S8 | open | |
 | C3 | SQLCipher-encrypted SQLite + key in the keychain | 2 | S3 | open | |
-| B5 B6 B9 B28 | Lead list, lead form, won/lost flow, web performance pass | 12 | S4–S5 | open | B5 needs A30's cursor API — ready on the S3 branch |
-| B7 B8 B10 | Kanban, Lead 360, import wizard | 10 | S6–S8 | open | B7 and B8 need A16's tenant stages, now on `main` |
+| B5 B6 B9 B28 | Lead list, lead form, won/lost flow, web performance pass | 12 | S4–S5 | **B5, B9, B28 in review** | `Dev2/b5-lead-list`, then `Dev2/b9-b28-won-lost-and-speed` on it; B6 on `Dev2/b6-lead-form` |
+| B7 B8 B10 | Kanban, Lead 360, import wizard | 10 | S6–S8 | **in review** | branch `Dev2/b7-b8-b10-board-lead360-import` (on B9 + B28); XLSX is "save as CSV" |
 | C4 C9 | Leads on mobile, mobile data performance | 8 | S7–S8 | open | the shell and the lead sheet exist (C1) |
 | B14 C6 | WhatsApp inbox on web and mobile | 9 | S10–S11 | open | needs Dev 3's C19 thread model |
 | B16 C21 C22 C23 C24 C25 | AI screens, next-best-action, scoring, plumbing, evals, fallback | 18 | S9–S13 | blocked | needs an Anthropic key for anything beyond the disabled provider |
@@ -312,7 +346,7 @@ Owns M4a (done), M5, M6, M8a, M8b, M8d, M9, M11.
 | C13 | WhatsApp connect: Embedded Signup, token rotation | 3 | S1 | blocked | **Meta business verification — file it today if it is not filed** |
 | C19 | Conversation/thread model + global inbox API | 3 | S4 | open | unblocks Dev 2's B14 and C6 |
 | A17 | Tenant data export + erasure, retention settings | 2 | S8 | open | |
-| B18 | Admin screens: users, pipeline config, WhatsApp connect, audit viewer | 6 | S8 | open | today stages are changed with a `PATCH` by hand |
+| B18 | Admin screens: users, pipeline config, WhatsApp connect, audit viewer | 6 | S8 | open | the APIs exist: `GET /v1/admin/audit`, `GET`/`POST /v1/admin/users`, `PATCH /v1/admin/users/:id/role` (§2.5). Stages are still changed with a `PATCH` by hand |
 | B11 B12 B24 C5 | Tasks, role-aware home, desktop reminders, mobile tasks | 13 | S4–S10 | open | B12 needs A18 |
 | C14 C15 B15 | Template manager API and UI, media messages | 11 | S6–S7 | blocked | needs a connected WhatsApp number (C13) |
 | C17 | Send throttling by tier, quality monitor, backoff | 3 | S7 | open | |
@@ -411,11 +445,21 @@ in `0003`, and both are two-day tasks that make inbound WhatsApp behave like a r
 4. **No EAS build has ever run.** `eas.json` is configuration only.
 5. **Migration `0003` changes what existing clients can see** — it re-logs every note and message against its
    lead's owner, so each client re-pulls them. On a large tenant that is a burst of change-log rows.
-6. **No admin UI for settings** (B18) — stages are changed with a `PATCH` today.
+6. **No admin UI for settings** (B18) — stages are changed with a `PATCH` today. The users, roles and audit
+   APIs behind that screen do exist (§2.5).
 7. **AI is disabled by default** (`AI_PROVIDER=none` returns `503 ai_disabled`) so CI needs no key.
 8. **Notes and messages change visibility rules** in the S3 branch; anyone testing against an old database must
    re-run migrations to get the re-log.
 9. **The sync engine can now reach an `upgrade` state** that no client renders yet (Dev 1, B4).
+10. **`audit_log` is append-only for the application role** — `revoke update, delete, truncate` in migration
+    `0005`. A retention policy (A17) is a migration, not a `delete` from the API, and the RLS suite fails if the
+    grant comes back.
+11. **A role change wipes that user's devices.** `PATCH /v1/admin/users/:id/role` sets the A9 wipe flag, because
+    masking and scope are applied as rows leave the server and the device is still holding what it pulled under
+    the old role. Expect a full re-sync for that one user after every promotion or demotion.
+12. **`redact` still mangles identifiers** — its phone pattern matches a quarter of all UUIDs. The audit page
+    keeps ids whole (§2.5), but A4's log redaction uses the same function, so a log line can contain `[phone]`
+    where an id was. Do not reuse `redact` on a value that is an id.
 
 ---
 

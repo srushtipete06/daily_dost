@@ -1,9 +1,11 @@
 import * as SecureStore from 'expo-secure-store';
+import 'react-native-get-random-values';
 import type { Role } from '@simplecrm/shared';
 
 // Android emulator reaches the host at 10.0.2.2
 export const BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3000';
 const KEY = 'session';
+const DEVICE_KEY = 'deviceId';
 
 /**
  * C2 · What survives a restart, in SecureStore (Keychain / Keystore). The access token is not in
@@ -16,6 +18,19 @@ export interface Sess {
   /** ms epoch. Past this, the app will not open until a refresh succeeds (tenant policy). */
   offlineUntil: number;
   user: { id: string; name: string; email: string; role: Role; tenantId: string };
+}
+
+export async function deviceId(): Promise<string> {
+  let id = await SecureStore.getItemAsync(DEVICE_KEY);
+  if (!id) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    id = `mobile-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    await SecureStore.setItemAsync(DEVICE_KEY, id);
+  }
+  return id;
 }
 
 /** The login / refresh / invite-accept response (`Session` in docs/openapi.yaml). */
@@ -43,22 +58,36 @@ export function endSession(r: EndReason) {
 export const readSession = async (): Promise<Sess | null> => {
   const raw = await SecureStore.getItemAsync(KEY);
   if (!raw) return null;
-  const s = JSON.parse(raw) as Partial<Sess> & { accessToken?: string };
-  // A session written before C2 has no offline window or device id: make it refresh once now.
-  if (!s.refreshToken || !s.user) return null;
-  return { refreshToken: s.refreshToken, user: s.user, deviceId: s.deviceId ?? newDeviceId(), offlineUntil: s.offlineUntil ?? 0 };
+  const session = JSON.parse(raw) as Partial<Sess> & { accessToken?: string };
+  if (!session.refreshToken || !session.user) return null;
+  const storedDeviceId = session.deviceId ?? await deviceId();
+  const migrated: Sess = {
+    refreshToken: session.refreshToken,
+    deviceId: storedDeviceId,
+    offlineUntil: session.offlineUntil ?? 0,
+    user: session.user,
+  };
+  if (session.deviceId !== storedDeviceId || session.offlineUntil === undefined) {
+    await writeSession(migrated);
+  }
+  return migrated;
 };
 export const writeSession = (s: Sess) => SecureStore.setItemAsync(KEY, JSON.stringify(s));
 export const clearSession = async () => { memory = null; await SecureStore.deleteItemAsync(KEY); };
 
-const newDeviceId = () => `mobile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-
 /** Past its offline window, a session must reach the server before the app opens. */
 export const offlineExpired = (s: Sess, now = Date.now()) => s.offlineUntil <= now;
 
-function adopt(r: TokenPair, deviceId: string): Sess {
+function adopt(r: TokenPair, id: string): Sess {
   memory = { accessToken: r.accessToken, expiresAt: Date.now() + r.expiresIn * 1000 };
-  return { refreshToken: r.refreshToken, deviceId, user: r.user, offlineUntil: Date.now() + r.offlineSessionDays * 86_400_000 };
+  return { refreshToken: r.refreshToken, deviceId: id, user: r.user, offlineUntil: Date.now() + r.offlineSessionDays * 86_400_000 };
+}
+
+export async function login(tenant: string, email: string, password: string): Promise<Sess> {
+  const id = (await readSession())?.deviceId ?? await deviceId();
+  const s = adopt(await post('/v1/auth/login', { tenant, email, password, deviceId: id }) as TokenPair, id);
+  await writeSession(s);
+  return s;
 }
 
 // ------------------------------------------------------------------ network
@@ -69,13 +98,6 @@ export async function post(path: string, body: unknown) {
   });
   if (!r.ok) throw new Error(r.status === 401 ? 'Invalid credentials' : 'Request failed');
   return r.json();
-}
-
-export async function login(tenant: string, email: string, password: string): Promise<Sess> {
-  const deviceId = (await readSession())?.deviceId ?? newDeviceId();
-  const s = adopt(await post('/v1/auth/login', { tenant, email, password, deviceId }) as TokenPair, deviceId);
-  await writeSession(s);
-  return s;
 }
 
 /** Thrown when the server could not be reached. Distinct from the session having ended. */

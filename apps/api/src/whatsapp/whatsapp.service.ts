@@ -1,22 +1,74 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
+import { PinoLogger } from 'nestjs-pino';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { SYNC_ENTITIES, uuidv7 } from '@simplecrm/shared';
 import { DbService } from '../db/db.service';
+import { captureUnexpectedException } from '../common/sentry';
+import { errorType, sanitizeLogFields } from '../common/log-sanitizer';
 import { decrypt } from '../common/crypto';
 import { e164FromWhatsapp } from '../common/phone';
 import { serverInsert, serverUpdate } from '../sync/row-store';
-import { JobQueue } from './job-queue';
+import { WhatsappJob } from './whatsapp-job';
+import { PermanentWhatsappError } from './whatsapp-failure';
+import { WhatsappOutboxService } from './whatsapp-outbox';
 
 const CSW_MS = 24 * 3600 * 1000;
 const digits = (s: string) => s.replace(/\D/g, '');
 
 @Injectable()
 export class WhatsappService {
-  private log = new Logger('whatsapp');
-  private queue = new JobQueue<{ tenantId: string; messageId: string }>((d) => this.send(d.tenantId, d.messageId));
-  constructor(private db: DbService) {}
+  constructor(
+    private db: DbService,
+    private readonly log: PinoLogger,
+    private readonly outbox: WhatsappOutboxService,
+  ) {}
 
-  enqueue(tenantId: string, messageId: string) { this.queue.add({ tenantId, messageId }); }
+  async processQueuedMessage(
+    job: WhatsappJob,
+    attemptNumber = 1,
+    maxAttempts = 4,
+  ): Promise<{ kind: 'busy'; retryAfterMs: number } | undefined> {
+    const claim = await this.outbox.claimDelivery(job);
+    if (claim.kind === 'busy') return claim;
+    if (claim.kind === 'finished') {
+      await this.outbox.reconcileReplay(job);
+      return;
+    }
+    if (claim.kind !== 'claimed') return;
+    try {
+      try {
+        await this.send(claim.tenantId, claim.messageId);
+      } catch (error) {
+        if (error instanceof PermanentWhatsappError || attemptNumber >= maxAttempts) {
+          await this.outbox.recordTerminalFailure(claim, error, attemptNumber);
+          if (error instanceof PermanentWhatsappError) return;
+        }
+        throw error;
+      }
+      await this.outbox.completeReplay(claim);
+    } finally {
+      await this.outbox.releaseDelivery(claim);
+    }
+  }
+
+  reportFinalQueueFailure(error: unknown, job: WhatsappJob, attempt: number): void {
+    this.log.error(sanitizeLogFields({
+      event: 'whatsapp.queue_job.failed',
+      requestId: job.requestId,
+      attempt,
+      errorType: errorType(error),
+    }));
+    captureUnexpectedException(error, { requestId: job.requestId, operation: 'whatsapp_queue_job' });
+  }
+
+  reportWebhookFailure(error: unknown, requestId: string) {
+    this.log.error(sanitizeLogFields({
+      event: 'whatsapp.webhook.failed',
+      requestId,
+      errorType: errorType(error),
+    }));
+    captureUnexpectedException(error, { requestId, operation: 'whatsapp_webhook' });
+  }
 
   // ---------------------------------------------------------------- webhook security
   verifyChallenge(q: Record<string, string>): string | null {
@@ -32,14 +84,17 @@ export class WhatsappService {
 
   // ---------------------------------------------------------------- inbound
   /** Processes a Meta webhook payload. Always idempotent (wamid is unique per tenant). */
-  async handleWebhook(payload: any) {
+  async handleWebhook(payload: any, requestId: string) {
     for (const entry of payload?.entry ?? []) {
       for (const ch of entry.changes ?? []) {
         const v = ch.value;
         const phoneNumberId = v?.metadata?.phone_number_id as string | undefined;
         if (!phoneNumberId) continue;
         const [acct] = await this.db.query(`select tenant_id from whatsapp_accounts where phone_number_id = $1`, [phoneNumberId]);
-        if (!acct) { this.log.warn(`unknown phone_number_id ${phoneNumberId}`); continue; }
+        if (!acct) {
+          this.log.warn(sanitizeLogFields({ event: 'whatsapp.webhook.unknown_account', requestId }));
+          continue;
+        }
         const tenantId = acct.tenant_id as string;
         for (const m of v.messages ?? []) await this.onInbound(tenantId, m, v.contacts?.[0]?.profile?.name);
         for (const s of v.statuses ?? []) await this.onStatus(tenantId, s);
@@ -108,16 +163,14 @@ export class WhatsappService {
     });
     if (!ctx) return;
     const { m, lead } = ctx;
-    const fail = (error: string) => this.db.tx(tenantId, (c) => serverUpdate(c, tenantId, 'messages', messageId, { status: 'failed', error }));
-
-    if (!lead?.phone) return fail('lead_has_no_phone');
+    if (!lead?.phone) throw new PermanentWhatsappError('business_rule', 'lead_has_no_phone');
     const [acct] = await this.db.query(`select phone_number_id, token_enc from whatsapp_accounts where tenant_id = $1`, [tenantId]);
-    if (!acct) return fail('whatsapp_not_connected');
+    if (!acct) throw new PermanentWhatsappError('business_rule', 'whatsapp_not_connected');
 
     const inWindow = lead.last_inbound_at && Date.now() - new Date(lead.last_inbound_at).getTime() < CSW_MS;
     const isTemplate = !!m.template_name;
-    if (!isTemplate && !inWindow) return fail('outside_24h_window_use_template');
-    if (isTemplate && !lead.wa_opt_in && !inWindow) return fail('no_opt_in');
+    if (!isTemplate && !inWindow) throw new PermanentWhatsappError('business_rule', 'outside_24h_window_use_template');
+    if (isTemplate && !lead.wa_opt_in && !inWindow) throw new PermanentWhatsappError('business_rule', 'no_opt_in');
 
     const body = isTemplate
       ? { messaging_product: 'whatsapp', to: digits(lead.phone), type: 'template',
@@ -131,9 +184,11 @@ export class WhatsappService {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
     });
-    if (res.status >= 500 || res.status === 429) throw new Error(`whatsapp transient ${res.status}`); // queue retries
+    if (res.status >= 500 || res.status === 429 || res.status === 408) {
+      throw new Error(`whatsapp transient ${res.status}`);
+    }
+    if (!res.ok) throw new PermanentWhatsappError('provider_rejected', `provider_http_${res.status}`, res.status);
     const json: any = await res.json().catch(() => ({}));
-    if (!res.ok) return fail(json?.error?.message ?? `http_${res.status}`);
     await this.db.tx(tenantId, (c) => serverUpdate(c, tenantId, 'messages', messageId, { status: 'sent', waMessageId: json.messages?.[0]?.id }));
   }
 }

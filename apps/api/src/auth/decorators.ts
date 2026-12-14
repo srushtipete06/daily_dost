@@ -4,6 +4,7 @@ import type { Actor, Permission } from '@simplecrm/shared';
 export interface RequestCtx {
   tenantId: string;
   actor: Actor;
+  requestId: string;
 }
 
 export const IS_PUBLIC = 'isPublic';

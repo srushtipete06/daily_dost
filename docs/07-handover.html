@@ -110,8 +110,9 @@ tbody tr:hover{background:var(--surface-2)}
 <li><a href="#21-branches">2.1 Branches</a></li>
 <li><a href="#22-delivered-in-s1-on-main">2.2 Delivered in S1 (on main)</a></li>
 <li><a href="#23-merged-in-s2-pr-2">2.3 Merged in S2 (PR #2)</a></li>
-<li><a href="#24-three-of-eight-s3-tasks-pr-3-ci-green">2.4 Three of eight S3 tasks (PR #3, CI green)</a></li>
-<li><a href="#25-budget">2.5 Budget</a></li>
+<li><a href="#24-three-of-eight-s3-tasks-merged-pr-3">2.4 Three of eight S3 tasks (merged, PR #3)</a></li>
+<li><a href="#25-a6-and-a11-pr-4-merged-pr-5-open">2.5 A6 and A11 (PR #4 merged, PR #5 open)</a></li>
+<li><a href="#26-budget">2.6 Budget</a></li>
 </ul>
 </li>
 <li><a href="#3-running-the-app-from-an-empty-machine">3 · Running the app from an empty machine</a><ul>
@@ -126,7 +127,7 @@ tbody tr:hover{background:var(--surface-2)}
 <li><a href="#4-running-the-checks">4 · Running the checks</a></li>
 <li><a href="#5-the-s3-branch">5 · The S3 branch</a></li>
 <li><a href="#6-remaining-work-by-developer">6 · Remaining work, by developer</a><ul>
-<li><a href="#61-dev-1-platform-sync-release-64-d-remaining">6.1 Dev 1 · Platform, sync &amp; release — 64 d remaining</a></li>
+<li><a href="#61-dev-1-platform-sync-release-60-d-remaining">6.1 Dev 1 · Platform, sync &amp; release — 60 d remaining</a></li>
 <li><a href="#62-dev-2-clients-leads-ai-73-d-remaining">6.2 Dev 2 · Clients, leads &amp; AI — 73 d remaining</a></li>
 <li><a href="#63-dev-3-domain-server-comms-reporting-72-d-remaining">6.3 Dev 3 · Domain server, comms &amp; reporting — 72 d remaining</a></li>
 <li><a href="#64-the-three-next-tickets-spelled-out">6.4 The three "next" tickets, spelled out</a></li>
@@ -173,7 +174,7 @@ the entity schemas, the merge logic. The server enforces them; clients use them 
 <tr>
 <td><code>main</code></td>
 <td>CI green</td>
-<td>S1 foundation + all of S2</td>
+<td>S1 + all of S2 + S3 part (A8 A19 A30) + A6 A11</td>
 <td>—</td>
 </tr>
 <tr>
@@ -184,9 +185,15 @@ the entity schemas, the merge logic. The server enforces them; clients use them 
 </tr>
 <tr>
 <td><code>s3/visibility-pagination-comms</code></td>
-<td><strong>PR #3 open, CI green</strong></td>
+<td>merged (PR #3)</td>
 <td>S3 part: A8 A19 A30, plus migration <code>0003</code></td>
-<td>Finish the rest of S3 on top of it, or merge it as it stands — see §5</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>Dev1/a6-a11-audit-masking</code></td>
+<td>PR #4 merged; <strong>PR #5 open, CI green</strong></td>
+<td>A6 audit read API and A11 viewer masking; #5 is the code review's remaining fixes</td>
+<td>Review and merge #5 — see §2.5</td>
 </tr>
 </tbody>
 </table>
@@ -282,7 +289,7 @@ every role; a caller with no write permission learned whether their payload pars
 <p><strong>Correction to §11 of the plan:</strong> the duplicate warning added to the web lead form is part of <strong>B6</strong> (lead form),
 not B28 (web performance pass). B6 is still open for its remaining field work.</p>
 </blockquote>
-<h3 id="24-three-of-eight-s3-tasks-pr-3-ci-green">2.4 Three of eight S3 tasks (PR #3, CI green)</h3>
+<h3 id="24-three-of-eight-s3-tasks-merged-pr-3">2.4 Three of eight S3 tasks (merged, PR #3)</h3>
 <table>
 <thead>
 <tr>
@@ -306,10 +313,54 @@ not B28 (web performance pass). B6 is still open for its remaining field work.</
 </tbody>
 </table>
 <p>Migration <code>0003</code> has been applied to a fresh database and the suite passes: <strong>132 black-box checks</strong> (22 of them
-new) and <strong>18 RLS checks</strong>. The remaining five S3 tasks are unstarted — see §5 and §6.</p>
-<h3 id="25-budget">2.5 Budget</h3>
-<p>260 ideal-dev-days planned, <strong>44 delivered</strong> (S1 17 d, S2 20 d, S3 part 7 d), <strong>216 remaining</strong>
-(Dev 1 64, Dev 2 73, Dev 3 72, plus the 7 d of S3 now verified and in review). At ~7.4 effective
+new) and <strong>18 RLS checks</strong>. The remaining five S3 tasks — A9, C2, C16, C18, C20 — are unstarted; see §5 and §6.</p>
+<h3 id="25-a6-and-a11-pr-4-merged-pr-5-open">2.5 A6 and A11 (PR #4 merged, PR #5 open)</h3>
+<table>
+<thead>
+<tr>
+<th>Task</th>
+<th>What it is</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A6</td>
+<td><code>GET /v1/admin/audit</code> — an owner-only keyset page over the audit log; coverage of deletes, reassignments and permission changes; the log is append-only for the application role</td>
+</tr>
+<tr>
+<td>A11</td>
+<td>Phone and email are masked to <code>[phone]</code> / <code>[email]</code> for a viewer, on every read path: sync pull, the records list and a single-lead read</td>
+</tr>
+</tbody>
+</table>
+<p>PR #4 shipped the read API and the masking. A code review of it found eight things; the two that
+blocked merge went in before it merged, and the rest are in <strong>PR #5</strong>:</p>
+<ul>
+<li><strong>The duplicate check was a phone-number oracle.</strong> <code>POST /v1/leads/dedupe-check</code> answered a
+  viewer's "does this number exist?" with the lead's name, company, owner and stage, which is the
+  mapping A11 removes — masking the phone in the reply changes nothing for a caller who typed the
+  number. It now needs <code>lead:create</code>, which a viewer and a marketing manager do not have. Both
+  clients already gate the entry points on that permission, so nobody loses the warning.</li>
+<li><strong>The audit log was writable by the application role.</strong> Migration <code>0001</code> granted it
+  <code>update, delete</code> on every table. Migration <code>0005</code> revokes them on <code>audit_log</code>: the application
+  appends and reads, and changing a row takes a migration. The RLS suite proves it.</li>
+<li><strong>A6's coverage half was missing.</strong> Nothing recorded a lead delete, a reassignment or a
+  permission change. All three are written now — the first two in <code>applyMutation</code>, where sync and
+  REST both pass, and the third by a new <code>PATCH /v1/admin/users/:id/role</code>.</li>
+<li><strong>Masking had no way to take effect.</strong> It is applied as rows leave the server, so a demoted rep
+  kept every lead's real phone number in their local database and a promoted one kept seeing
+  <code>[phone]</code>. A role change now flags that user for the remote wipe A9 already built, and pull
+  clears the flag as it hands it over.</li>
+<li><strong>Redaction was destroying the log's own ids.</strong> <code>redact</code>'s phone pattern matches a quarter of all
+  UUIDs, because a UUID's hyphens count as separators:
+  <code>f1dc8909-959d-4aca-ac72-782084c7af2c</code> came back as <code>f1dc8909-959d-4aca-ac[phone]c7af2c</code>. An id
+  now passes through whole. <code>redact</code> itself is unchanged — see §9.</li>
+<li>Smaller: login rows keep their device id instead of coming back empty, the audit index is built
+  <code>concurrently</code>, and the new routes joined the role × endpoint matrix.</li>
+</ul>
+<h3 id="26-budget">2.6 Budget</h3>
+<p>260 ideal-dev-days planned, <strong>48 delivered</strong> (S1 17 d, S2 20 d, S3 part 7 d, A6 + A11 4 d), <strong>212 remaining</strong>
+(Dev 1 60, Dev 2 73, Dev 3 72, less PR #5 which is in review). At ~7.4 effective
 days per developer per sprint that is S3–S13, MVP gate still at S8, provided the external blockers in §7 are
 started now rather than when their sprint arrives.</p>
 <hr />
@@ -526,8 +577,8 @@ the same database fails. Reset first:</p>
 service container, and <code>mobile typecheck</code>.</p>
 <hr />
 <h2 id="5-the-s3-branch">5 · The S3 branch</h2>
-<p><code>s3/visibility-pagination-comms</code> — <a href="https://github.com/dhanashreee194/daily_dost/pull/3">PR #3</a>, CI green. It
-crosses module lines, which is why it should merge early rather than be sat on.</p>
+<p><code>s3/visibility-pagination-comms</code> — <a href="https://github.com/dhanashreee194/daily_dost/pull/3">PR #3</a>, <strong>merged</strong>. It
+is on <code>main</code>; this section stays because what it changed affects everyone's tickets.</p>
 <p><strong>What is in it</strong></p>
 <ul>
 <li><strong>A8</strong> (Dev 1, M2) — notes and messages are visible through the lead they hang off, not through their author or
@@ -548,9 +599,9 @@ microseconds. Each page resumed just before the row it should have resumed after
 microsecond was skipped: a walk in pages of two returned 12 of 15 leads. The cursor is now the value as Postgres
 prints it, and the suite walks the list two rows at a time and asserts the pages tile it exactly. Seeded rows
 share a timestamp, which is why a 15-row demo workspace caught what a hand test on live data would not have.</p>
-<p><strong>What is left on this branch</strong></p>
-<p>Nothing blocking: it can merge as it stands. The five unstarted S3 tasks (A9, C2, C16, C18, C20) are §6's
-"next" rows and can be built on top of it or after it merges.</p>
+<p><strong>What is left of S3</strong></p>
+<p>Five tasks — A9, C2, C16, C18, C20 — are unstarted and are §6's "next" rows; A6 and A11 (§2.5) were
+pulled forward out of S3 and S6 and are on <code>main</code>, with the review's remaining fixes in PR #5.</p>
 <p><strong>Risk to watch:</strong> A8 changes who can see existing rows. On a real deployment the migration's re-log makes every
 client re-pull affected notes and messages; on a large tenant that is a burst of change-log rows. Worth a look at
 <code>A22</code> (change-log compaction) before this ships to anyone with real volume.</p>
@@ -558,7 +609,7 @@ client re-pull affected notes and messages; on a large tenant that is a burst of
 <h2 id="6-remaining-work-by-developer">6 · Remaining work, by developer</h2>
 <p>Status column: <strong>next</strong> = start here, <strong>open</strong> = not started, <strong>blocked</strong> = waiting on something in §7.
 Days are the plan's ideal-day estimates.</p>
-<h3 id="61-dev-1-platform-sync-release-64-d-remaining">6.1 Dev 1 · Platform, sync &amp; release — 64 d remaining</h3>
+<h3 id="61-dev-1-platform-sync-release-60-d-remaining">6.1 Dev 1 · Platform, sync &amp; release — 60 d remaining</h3>
 <p>Owns M0, M2, M3, M7, M12, M13, M15. The through-line: the sync engine and everything that proves the system is
 safe to run.</p>
 <table>
@@ -579,30 +630,30 @@ safe to run.</p>
 <td>7</td>
 <td>S3</td>
 <td>done</td>
-<td>PR #3, verified against a real database (§5)</td>
+<td>PR #3, merged; verified against a real database (§5)</td>
 </tr>
 <tr>
 <td>A6</td>
-<td>Audit log coverage + <code>GET /v1/admin/audit</code> paged</td>
+<td>~~Audit log coverage + <code>GET /v1/admin/audit</code> paged~~</td>
 <td>2</td>
 <td>S3</td>
-<td><span class="pill next">next</span></td>
-<td>rows are already written by settings, merge, import and export; the read API is missing</td>
+<td>done</td>
+<td>PR #4 merged; coverage, append-only and the id fix in PR #5 (§2.5)</td>
 </tr>
 <tr>
 <td>A11</td>
-<td>Field-level masking (phone/email for viewer)</td>
+<td>~~Field-level masking (phone/email for viewer)~~</td>
 <td>2</td>
 <td>S6</td>
-<td><span class="pill open">open</span></td>
-<td>A13's dedupe already masks; reuse that shape</td>
+<td>done</td>
+<td>PR #4 merged; the dedupe oracle and the wipe-on-role-change in PR #5 (§2.5)</td>
 </tr>
 <tr>
 <td>A20</td>
 <td>Initial-sync paging, 100 k rows &lt; 60 s</td>
 <td>3</td>
 <td>S4</td>
-<td><span class="pill open">open</span></td>
+<td><span class="pill next">next</span></td>
 <td></td>
 </tr>
 <tr>
@@ -675,7 +726,7 @@ safe to run.</p>
 <td>2</td>
 <td>S6</td>
 <td><span class="pill open">open</span></td>
-<td>the server side of wipe is in the S3 branch</td>
+<td>the server side is on <code>main</code>; a role change sets the same flag (PR #5), so the client has two reasons to wipe</td>
 </tr>
 <tr>
 <td>B23 A32 A33</td>
@@ -711,8 +762,9 @@ safe to run.</p>
 </tr>
 </tbody>
 </table>
-<p><strong>Start with:</strong> A6 — the audit rows exist and nobody can read them, which is the kind of gap a customer finds
-first. A21 and B4 pair well after it: the sync engine can already reach an <code>upgrade</code> state no client renders.</p>
+<p><strong>Start with:</strong> A20 — A23 and A24 sit in the same sprint and the three are the last of the sync engine's
+unproven claims. After them, B4: the engine can now reach two states no client renders, <code>upgrade</code> (A19) and the
+remote wipe (A9, and a role change — §2.5).</p>
 <h3 id="62-dev-2-clients-leads-ai-73-d-remaining">6.2 Dev 2 · Clients, leads &amp; AI — 73 d remaining</h3>
 <p>Owns M14 (done), M1, M4b, M4c, M4d, M8c, M10.</p>
 <table>
@@ -733,7 +785,7 @@ first. A21 and B4 pair well after it: the sync engine can already reach an <code
 <td>4</td>
 <td>S3</td>
 <td><span class="pill next">next</span></td>
-<td>schema is already in migration <code>0003</code>; see §6.4</td>
+<td>schema is already in migration <code>0003</code>; pull now delivers the wipe flag and clears it, and a role change sets it (§2.5); see §6.4</td>
 </tr>
 <tr>
 <td>C2</td>
@@ -887,7 +939,7 @@ half its schema is already written.</p>
 <td>6</td>
 <td>S8</td>
 <td><span class="pill open">open</span></td>
-<td>today stages are changed with a <code>PATCH</code> by hand</td>
+<td>the APIs exist: <code>GET /v1/admin/audit</code>, <code>GET</code>/<code>POST /v1/admin/users</code>, <code>PATCH /v1/admin/users/:id/role</code> (§2.5). Stages are still changed with a <code>PATCH</code> by hand</td>
 </tr>
 <tr>
 <td>B11 B12 B24 C5</td>
@@ -1061,11 +1113,21 @@ in <code>0003</code>, and both are two-day tasks that make inbound WhatsApp beha
 <li><strong>No EAS build has ever run.</strong> <code>eas.json</code> is configuration only.</li>
 <li><strong>Migration <code>0003</code> changes what existing clients can see</strong> — it re-logs every note and message against its
    lead's owner, so each client re-pulls them. On a large tenant that is a burst of change-log rows.</li>
-<li><strong>No admin UI for settings</strong> (B18) — stages are changed with a <code>PATCH</code> today.</li>
+<li><strong>No admin UI for settings</strong> (B18) — stages are changed with a <code>PATCH</code> today. The users, roles and audit
+   APIs behind that screen do exist (§2.5).</li>
 <li><strong>AI is disabled by default</strong> (<code>AI_PROVIDER=none</code> returns <code>503 ai_disabled</code>) so CI needs no key.</li>
 <li><strong>Notes and messages change visibility rules</strong> in the S3 branch; anyone testing against an old database must
    re-run migrations to get the re-log.</li>
 <li><strong>The sync engine can now reach an <code>upgrade</code> state</strong> that no client renders yet (Dev 1, B4).</li>
+<li><strong><code>audit_log</code> is append-only for the application role</strong> — <code>revoke update, delete, truncate</code> in migration
+    <code>0005</code>. A retention policy (A17) is a migration, not a <code>delete</code> from the API, and the RLS suite fails if the
+    grant comes back.</li>
+<li><strong>A role change wipes that user's devices.</strong> <code>PATCH /v1/admin/users/:id/role</code> sets the A9 wipe flag, because
+    masking and scope are applied as rows leave the server and the device is still holding what it pulled under
+    the old role. Expect a full re-sync for that one user after every promotion or demotion.</li>
+<li><strong><code>redact</code> still mangles identifiers</strong> — its phone pattern matches a quarter of all UUIDs. The audit page
+    keeps ids whole (§2.5), but A4's log redaction uses the same function, so a log line can contain <code>[phone]</code>
+    where an id was. Do not reuse <code>redact</code> on a value that is an id.</li>
 </ol>
 <hr />
 <h2 id="10-definition-of-done-per-task">10 · Definition of done, per task</h2>

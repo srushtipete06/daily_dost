@@ -1,3 +1,4 @@
+
 {
   "name": "@simplecrm/sync",
   "version": "0.1.0",
@@ -5,7 +6,18 @@
   "module": "src/index.ts",
   "react-native": "src/index.ts",
   "types": "dist/index.d.ts",
-  "scripts": { "build": "tsc -p .", "typecheck": "tsc -p . --noEmit", "test": "vitest run" },
-  "dependencies": { "@simplecrm/shared": "*" },
-  "devDependencies": { "typescript": "^5.6.3", "vitest": "^2.1.4" }
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "vitest run",
+    "benchmark": "npm run build -w @simplecrm/shared && npm run build -w @simplecrm/sync && node benchmark/initial-sync.mjs"
+  },
+  "dependencies": {
+    "@simplecrm/shared": "*"
+  },
+  "devDependencies": {
+    "fast-check": "^3.23.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.4"
+  }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SyncRow } from '@simplecrm/shared';
-import { HttpTransport, SyncEngine, type SyncStatus } from '@simplecrm/sync';
+import { HttpTransport, SyncEngine, type SyncProgress, type SyncStatus } from '@simplecrm/sync';
 import { BASE, endSession, getToken, type Sess } from '../app/session';
 import { SqliteAdapter } from './sqlite-adapter';
 
@@ -22,6 +22,7 @@ export function useSyncEngine(sess: Sess) {
   const store = useRef<SqliteAdapter | null>(null);
   const sessRef = useRef(sess); sessRef.current = sess;
   const [status, setStatus] = useState<{ s: SyncStatus; p: number }>({ s: 'idle', p: 0 });
+  const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [rows, setRows] = useState<Record<string, SyncRow[]>>({});
   const [ready, setReady] = useState(false);
 
@@ -34,6 +35,7 @@ export function useSyncEngine(sess: Sess) {
 
   useEffect(() => {
     let live = true;
+    setProgress(null);
     (async () => {
       const adapter = await SqliteAdapter.open(dbName(sess.user));
       if (!live) return;
@@ -41,10 +43,16 @@ export function useSyncEngine(sess: Sess) {
       // C2: getToken refreshes before expiry and rotates the refresh token, as on the web.
       const transport = new HttpTransport(BASE, getToken);
       engine.current = new SyncEngine(adapter, transport, sessRef.current.deviceId, {
-        onStatus: (s, p) => setStatus({ s, p }),
+        onStatus: (s, p) => {
+          setStatus({ s, p });
+          if (s === 'syncing') setProgress(null);
+        },
+        onProgress: (progress) => {
+          if (live) setProgress(progress);
+        },
         onChange: () => void reloadAll(),
         // A9: the account was deactivated with a wipe. App.tsx signs out and destroys the database.
-        onWipe: () => endSession({ wipe: true, why: 'disabled' }),
+        onWipe: () => { setRows({}); endSession({ wipe: true, why: 'disabled' }); },
       });
       await reloadAll();
       setReady(true);
@@ -56,6 +64,7 @@ export function useSyncEngine(sess: Sess) {
   return {
     ready,
     status,
+    progress,
     rowsOf: <T extends SyncRow>(entity: string) => (rows[entity] ?? []) as T[],
     sync: () => engine.current?.sync().catch(() => undefined),
     create: (entity: string, data: Record<string, unknown>) => engine.current!.create(entity, data),

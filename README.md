@@ -39,7 +39,25 @@ npm run dev                     # api :3000 + web :5173
 The API validates its environment at boot and names anything missing or malformed, so a bad `.env`
 fails immediately instead of at the first request. The API contract is served at
 http://localhost:3000/docs (`/docs/openapi.json`, `/docs/openapi.yaml`) and lives in `docs/openapi.yaml`.
-Sign in at http://localhost:5173 with workspace `demo`; the seeded users (one per role) and their password are printed by `npm run db:seed` (`apps/api/src/db/seed.ts`). Change them outside local dev.
+Sign in at http://localhost:5173 with workspace `demo`; `npm run db:seed` creates local-only sample users without printing their credentials. Change them outside local development.
+
+### API observability
+
+`SENTRY_DSN` is optional for local development and tests. Set it in the root `.env` to enable
+server-side API error reporting; production startup requires it, so provide it through the hosting
+platform's secret manager. Never use a `VITE_` variable for the DSN. `SENTRY_RELEASE` may be set
+by deployment configuration to identify a release. Request IDs are returned in `x-request-id` and
+are carried into sync and queued-job failure logs. Logs omit request/response bodies and scrub
+common credentials and personal data before reporting. Sentry's default integrations are disabled;
+only explicitly captured errors are sent after event scrubbing.
+
+`GET /metrics` exposes Prometheus text-format sync latency, rejection counts by bounded reason, and
+pending WhatsApp queue depth. It does not expose default process metrics or tenant/request labels.
+When `METRICS_TOKEN` is unset, the endpoint is open for local development; production startup
+requires a 32-character token, supplied through the hosting platform's secret manager, and scrapes
+must send it as a bearer token. Example rejection-rate query:
+`sum by (reason) (rate(simplecrm_sync_mutations_rejected_total[5m]))`. Prometheus scrape targets
+and dashboard provisioning remain deployment/Ops configuration and are not included in this repo.
 
 Desktop: install Rust, then `npm run desktop:dev` (see apps/desktop/README.md).
 Mobile: `cd apps/mobile && npm install && npx expo start` (Android emulator: `EXPO_PUBLIC_API_URL=http://10.0.2.2:3000`).

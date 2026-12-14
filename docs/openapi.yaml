@@ -25,10 +25,12 @@ tags:
   - { name: whatsapp }
   - { name: marketing }
   - { name: docs }
+  - { name: monitoring }
 
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+    metricsBearer: { type: http, scheme: bearer, description: METRICS_TOKEN configured by the deployment }
   schemas:
     Error:
       type: object
@@ -60,13 +62,20 @@ components:
         op: { type: string, enum: [upsert, delete] }
         patch: { type: object, additionalProperties: true }
         hlc: { type: string, pattern: '^\d{13}-\d{4}-.+$' }
+        baseClocks:
+          type: object
+          description: |
+            Optional field clocks observed when this mutation was created. New clients send one
+            entry per patched field (null means no field clock was observed). The server uses
+            a newer current field clock to distinguish stale edits from sequential ones.
+          additionalProperties: { type: [string, 'null'], pattern: '^\d{13}-\d{4}-.+$' }
     MutationResult:
       type: object
       required: [id, status]
       properties:
         id: { type: string }
         status: { type: string, enum: [applied, rejected] }
-        reason: { type: string, enum: [forbidden, unknown_entity, clock_skew, conflict, invalid] }
+        reason: { type: string, enum: [forbidden, unknown_entity, clock, invalid, scope, offline_expired], description: '`offline_expired` (A10) - made while the device had been offline past the tenant window.' }
     TenantSettings:
       type: object
       description: A16 · Per-tenant configuration. Stages are data, not a compiled-in enum.
@@ -123,6 +132,19 @@ components:
               reason: { type: string }
               duplicateOf: { type: string, format: uuid }
               name: { type: string }
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        userName: { type: string }
+        deviceId: { type: string }
+        platform: { type: string, enum: [web, desktop, mobile] }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        onlineAuthAt: { type: string, format: date-time }
+        offlineUntil: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
     AdminUser:
       type: object
       description: A9. `status` is derived - deactivated, invited (no password yet) or active.
@@ -199,6 +221,20 @@ security:
   - bearer: []
 
 paths:
+  /metrics:
+    get:
+      tags: [monitoring]
+      security:
+        - metricsBearer: []
+      summary: Prometheus scrape endpoint. Requires METRICS_TOKEN when configured.
+      responses:
+        '200':
+          description: Aggregate API metrics in Prometheus text format.
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { description: A metrics bearer token is required or was invalid. }
+
   /health:
     get:
       tags: [health]
@@ -256,7 +292,7 @@ paths:
       description: |
         Single use. Presenting a rotated token revokes the whole family (reuse detection).
         A9: for a deactivated user the 401 body is `{ error: user_disabled, wipe }`; with `wipe: true`
-        the client must destroy its local data.
+        the client must destroy its local data. A10: for a revoked device it is `{ error: device_revoked }`.
       requestBody:
         required: true
         content:
@@ -331,6 +367,33 @@ paths:
         '201': { description: Password changed. Sign in again. }
         '400': { description: 'Validation failed, or `invalid_token`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '429': { description: Too many attempts. }
+  /v1/devices:
+    get:
+      tags: [auth]
+      summary: Devices that hold a session. Your own; with `user:manage`, anyone's.
+      description: |
+        A10. A device is registered on its first sign-in; every online sign-in (login, refresh,
+        invite accept) restarts its offline window, so `offlineUntil` is when it must next reach the
+        server. `?userId=` (someone else) and `?all=1` need `user:manage`.
+      parameters:
+        - { name: userId, in: query, schema: { type: string, format: uuid } }
+        - { name: all, in: query, schema: { type: string, enum: ['1', 'true'] } }
+      responses:
+        '200': { description: Devices, most recently seen first., content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Device' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/devices/{id}/revoke:
+    post:
+      tags: [auth]
+      summary: Sign one device out. Your own, or anyone's with `user:manage`.
+      description: |
+        A10. Revokes that device's refresh tokens. Its next refresh and its next push answer 401
+        `{ error: device_revoked }`; the user's other devices are untouched. A password sign-in on
+        the device admits it again.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Revoked. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such device. }
   /v1/auth/logout:
     post:
       tags: [auth]
@@ -373,14 +436,56 @@ paths:
         '400': { $ref: '#/components/responses/ValidationFailed' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '426': { $ref: '#/components/responses/UpgradeRequired' }
+  /v1/sync/conflicts:
+    get:
+      tags: [sync]
+      summary: Paginated conflicts for rows currently visible to this actor.
+      description: |
+        Read-only feed of losing field values from mutations whose observed base clock is older
+        than the current server clock. Matching or future base clocks are not conflicts. Phone and
+        email losing values are masked for viewers. Older clients may omit baseClocks; their
+        mutations remain accepted but cannot be classified as conflicts.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 512 } }
+      responses:
+        '200':
+          description: Conflict records ordered by creation time, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, entity, rowId, field, losingValue, losingActorId, losingHlc, timestamp]
+                      properties:
+                        id: { type: string, format: uuid }
+                        entity: { type: string, enum: [leads, tasks, notes, messages] }
+                        rowId: { type: string, format: uuid }
+                        field: { type: string }
+                        losingValue: {}
+                        losingActorId:
+                          type: [string, 'null']
+                          format: uuid
+                          description: Null when the prior value predates A21 authorship tracking or was system-authored.
+                        losingHlc: { type: string, pattern: '^\d{13}-\d{4}-.+$' }
+                        timestamp: { type: string, format: date-time }
+                  nextCursor: { type: [string, 'null'] }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/sync/pull:
     get:
       tags: [sync]
       summary: Changes visible to this actor since a cursor.
       description: Includes tombstones, and scope-deletes for rows that left the actor's visibility.
       parameters:
-        - { name: cursor, in: query, schema: { type: integer, default: 0 } }
-        - { name: limit, in: query, schema: { type: integer, default: 500, maximum: 1000 } }
+        - { name: cursor, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 } }
         - name: protocol
           in: query
           required: false
@@ -415,11 +520,12 @@ paths:
                         deleted: { type: boolean }
                         reason:
                           type: string
-                          enum: [delete, scope]
+                          enum: [tombstone, scope]
                           description: |
                             `scope` means the row still exists but has left this actor's visibility —
                             for a note or a message, because the lead it hangs off was reassigned (A8).
                         row: { $ref: '#/components/schemas/SyncRow' }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '426': { $ref: '#/components/responses/UpgradeRequired' }
 
@@ -516,7 +622,7 @@ paths:
   /v1/leads/dedupe-check:
     post:
       tags: [leads]
-      summary: Leads that look like the one described. Requires `lead:read`.
+      summary: Leads that look like the one described. Requires `lead:create`.
       description: |
         Phone and email match exactly (both are normalised on write), name matches with company
         case-insensitively. Candidates the caller may not see are returned without contact
@@ -701,6 +807,121 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { description: No such user. }
 
+  /v1/admin/users/{id}/role:
+    patch:
+      tags: [admin]
+      summary: Change a user's role. Requires `user:manage`.
+      description: |
+        A6 · The change is audited as `user.role_change`, with the role before and after.
+
+        A11 · Masking and scope are applied as rows leave the server, so the user's devices are
+        flagged for a remote wipe: the next pull returns `wipe: true` and nothing else, and the
+        device re-syncs from scratch under the new role. Without it a demoted user keeps every
+        lead's phone number in their local database, and a promoted one keeps seeing `[phone]`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [owner, sales_manager, sales_exec, marketing_manager, viewer] }
+      responses:
+        '200':
+          description: The role as it now stands. `changed` is false when it was already that role.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, role, changed]
+                properties:
+                  id: { type: string, format: uuid }
+                  role: { type: string }
+                  changed: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user in this workspace., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /v1/admin/audit:
+    get:
+      tags: [admin]
+      summary: Read workspace audit records. Requires `audit:read`.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 512 }, description: Opaque keyset cursor from the previous page. }
+      responses:
+        '200':
+          description: One page of tenant audit records.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, action, timestamp]
+                      properties:
+                        id: { type: integer }
+                        actorId: { type: string, nullable: true, format: uuid }
+                        action: { type: string }
+                        target: { type: string, nullable: true }
+                        metadata: { type: object, nullable: true, additionalProperties: true }
+                        timestamp: { type: string }
+                  nextCursor: { type: string, nullable: true }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/whatsapp/dlq:
+    get:
+      tags: [admin, whatsapp]
+      summary: List tenant WhatsApp dead letters. Requires `settings:manage` (owner).
+      description: Error details are sanitized and replay history contains no message bodies, credentials, or raw provider responses.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: Recent tenant-scoped dead letters with their replay history.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: object, additionalProperties: true }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/whatsapp/dlq/{id}/replay:
+    post:
+      tags: [admin, whatsapp]
+      summary: Request an authorized replay of an open tenant DLQ record.
+      description: Requires `settings:manage` (owner). Replays use stable attempt-specific job IDs; provider acceptance ambiguity means delivery is not exactly once.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201':
+          description: Replay intent durably recorded and eligible for dispatch.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, replayAttempt]
+                properties:
+                  id: { type: string, format: uuid }
+                  replayAttempt: { type: integer, minimum: 1 }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No DLQ record exists for this tenant., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: The record is already replaying/resolved or its message is not eligible., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
   /webhooks/whatsapp:
     get:
       tags: [whatsapp]
@@ -764,6 +985,81 @@ paths:
         '201': { description: Segment and matching count., content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { description: Tenant AI quota exhausted., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/marketing/ai/usage:
+    get:
+      tags: [marketing]
+      summary: This month's AI usage, quota and cost. Requires `ai:use`.
+      description: |
+        C23. `used` counts requests that reached the model (`ok` and `invalid_output`); cached answers
+        and failures are listed but do not use quota. `costMicro` is in micro-dollars, priced by
+        AI_PRICE_IN_MICRO_PER_TOKEN / AI_PRICE_OUT_MICRO_PER_TOKEN.
+      responses:
+        '200':
+          description: Usage.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  quota: { type: integer }
+                  used: { type: integer }
+                  remaining: { type: integer }
+                  resetsAt: { type: string, format: date-time }
+                  costMicro: { type: integer }
+                  models: { type: object, properties: { small: { type: string }, large: { type: string } } }
+                  byFeature:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        feature: { type: string }
+                        runs: { type: integer }
+                        cached: { type: integer }
+                        failures: { type: integer }
+                        tokensIn: { type: integer }
+                        tokensOut: { type: integer }
+                        costMicro: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/marketing/ai/next-action:
+    post:
+      tags: [marketing]
+      summary: Up to three next steps for a lead, each citing its signal. Requires `lead:read` on the lead.
+      description: |
+        C21. Deterministic rules always answer (`source: rules`); with AI on, the model may reword and
+        reorder them (`source: ai`) but only around signals the rules found. When AI is off, out of
+        quota (429 from the gateway), down or wrong, the rules' answer comes back with `fallback` set to
+        the reason — this route does not fail because AI did.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [leadId], properties: { leadId: { type: string, format: uuid } } }
+      responses:
+        '201':
+          description: Suggestions.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  leadId: { type: string, format: uuid }
+                  source: { type: string, enum: [rules, ai] }
+                  fallback: { type: string, description: 'Why AI was not used: ai_not_enabled, ai_quota_exhausted, ai_disabled, ai_unavailable, ai_invalid_output, ai_cited_unknown_signal.' }
+                  generatedAt: { type: string, format: date-time }
+                  signals: { type: object, additionalProperties: true }
+                  suggestions:
+                    type: array
+                    maxItems: 3
+                    items:
+                      type: object
+                      properties:
+                        action: { type: string }
+                        title: { type: string }
+                        why: { type: string }
+                        signal: { type: string, enum: [last_contact, unanswered_inbound, stage_age, overdue_tasks, no_next_action, temperature, value, new_lead] }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such lead. }
   /v1/marketing/ai/reply-suggestions:
     post:
       tags: [marketing]

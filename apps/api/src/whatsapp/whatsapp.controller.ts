@@ -1,14 +1,22 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, Post, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Can, Ctx, Public, RequestCtx } from '../auth/decorators';
 import { DbService } from '../db/db.service';
 import { encrypt } from '../common/crypto';
 import { WhatsappService } from './whatsapp.service';
+import { WhatsappOutboxService } from './whatsapp-outbox';
+
+const dlqQuerySchema = z.object({ limit: z.coerce.number().int().min(1).max(100).default(50) });
 
 @Controller()
 export class WhatsappController {
-  constructor(private wa: WhatsappService, private db: DbService) {}
+  constructor(
+    private wa: WhatsappService,
+    private db: DbService,
+    private readonly outbox: WhatsappOutboxService,
+  ) {}
 
   /** Meta webhook verification handshake. */
   @Public() @Get('webhooks/whatsapp')
@@ -23,7 +31,8 @@ export class WhatsappController {
   async inbound(@Req() req: Request & { rawBody?: Buffer }, @Body() body: unknown) {
     if (!this.wa.verifySignature(req.rawBody, req.headers['x-hub-signature-256'] as string)) throw new ForbiddenException();
     // ack fast; processing errors are logged, Meta retries only on non-200
-    this.wa.handleWebhook(body).catch((e) => console.error('webhook error', e));
+    const requestId = typeof req.id === 'string' ? req.id : randomUUID();
+    this.wa.handleWebhook(body, requestId).catch((e) => this.wa.reportWebhookFailure(e, requestId));
     return { ok: true };
   }
 
@@ -37,5 +46,16 @@ export class WhatsappController {
        on conflict (tenant_id) do update set phone_number_id = $2, waba_id = $3, token_enc = $4`,
       [ctx.tenantId, b.data.phoneNumberId, b.data.wabaId ?? null, encrypt(b.data.accessToken)]);
     return { connected: true };
+  }
+
+  @Get('v1/admin/whatsapp/dlq') @Can('settings:manage')
+  listDeadLetters(@Ctx() ctx: RequestCtx, @Query() query: Record<string, string>) {
+    const { limit } = dlqQuerySchema.parse({ limit: query.limit });
+    return this.outbox.listDeadLetters(ctx.tenantId, limit);
+  }
+
+  @Post('v1/admin/whatsapp/dlq/:id/replay') @Can('settings:manage')
+  replayDeadLetter(@Ctx() ctx: RequestCtx, @Param('id', ParseUUIDPipe) id: string) {
+    return this.outbox.requestReplay(ctx.tenantId, ctx.actor.id, id);
   }
 }

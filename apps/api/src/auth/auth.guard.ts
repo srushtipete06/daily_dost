@@ -1,9 +1,11 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { randomUUID } from 'node:crypto';
 import { can, type Permission, type Role } from '@simplecrm/shared';
 import { verify } from 'jsonwebtoken';
 import { DbService } from '../db/db.service';
 import { ALLOW_WIPE, IS_PUBLIC, PERMISSION } from './decorators';
+import type { RequestCtx } from './decorators';
 import { TeamsService } from './teams.service';
 
 type GuardActor = { id: string; role: Role; teamIds: string[] };
@@ -18,7 +20,12 @@ export class AuthGuard implements CanActivate {
     const targets = [ec.getHandler(), ec.getClass()];
     if (this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, targets)) return true;
 
-    const req = ec.switchToHttp().getRequest();
+    const req = ec.switchToHttp().getRequest<{
+      headers: Record<string, string | undefined>;
+      id?: unknown;
+      ctx?: RequestCtx;
+    }>();
+    const requestId = typeof req.id === 'string' ? req.id : randomUUID();
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
     if (!token) throw new UnauthorizedException();
     let claims: { sub: string; tid: string };
@@ -47,12 +54,16 @@ export class AuthGuard implements CanActivate {
     });
     if (!found.actor) throw new UnauthorizedException(found.refused);
     const actor = found.actor;
-    if (found.wiping) { req.ctx = { tenantId: claims.tid, actor }; return true; }
+    if (found.wiping) { req.ctx = { tenantId: claims.tid, actor, requestId }; return true; }
 
     const perm = this.reflector.getAllAndOverride<Permission | undefined>(PERMISSION, targets);
     if (perm && !can(actor.role, perm)) throw new ForbiddenException(`missing permission ${perm}`);
 
-    req.ctx = { tenantId: claims.tid, actor };
+    req.ctx = {
+      tenantId: claims.tid,
+      actor,
+      requestId,
+    };
     return true;
   }
 }

@@ -6,11 +6,18 @@ services:
     volumes: [pgdata:/var/lib/postgresql/data]
   redis:
     image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
     ports: ["6379:6379"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   minio:
     image: minio/minio
     command: server /data --console-address ":9001"
     environment: { MINIO_ROOT_USER: minio, MINIO_ROOT_PASSWORD: minio12345 }
     ports: ["9000:9000", "9001:9001"]
     volumes: [miniodata:/data]
-volumes: { pgdata: {}, miniodata: {} }
+volumes: { pgdata: {}, redisdata: {}, miniodata: {} }

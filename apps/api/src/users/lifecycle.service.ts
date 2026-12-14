@@ -5,6 +5,7 @@ import type { Role } from '@simplecrm/shared';
 import { AuthService, type TokenPair } from '../auth/auth.service';
 import type { RequestCtx } from '../auth/decorators';
 import { TeamsService } from '../auth/teams.service';
+import { writeAudit } from '../common/audit';
 import { appLink, Mailer, type Mail } from '../common/mailer';
 import { DbService } from '../db/db.service';
 
@@ -121,7 +122,7 @@ export class LifecycleService {
     const hash = await this.auth.hashPassword(password);
     return this.consume(token, 'invite', async (c, tenant, user) => {
       await c.query(`update users set password_hash = $2, last_login_at = now() where id = $1`, [user.id, hash]);
-      await c.query(`insert into audit_log(tenant_id,user_id,action,target) values($1,$2,'user.invite_accept',$3)`, [tenant.id, user.id, user.id]);
+      await writeAudit(c, tenant.id, user.id, 'user.invite_accept', user.id);
       return this.auth.issueSession(c, tenant, user, randomUUID(), deviceId);
     });
   }
@@ -134,7 +135,7 @@ export class LifecycleService {
       const u = (await c.query(`select id, email, name from users where lower(email) = lower($1) and status = 'active'`, [email])).rows[0];
       if (!u) return null;
       const t = await this.issueToken(c, tenant.id, u.id, 'reset', null);
-      await c.query(`insert into audit_log(tenant_id,user_id,action,target) values($1,$2,'user.password_forgot',$3)`, [tenant.id, u.id, u.id]);
+      await writeAudit(c, tenant.id, u.id, 'user.password_forgot', u.id);
       return {
         to: u.email,
         subject: 'Reset your SimpleCRM password',
@@ -150,7 +151,7 @@ export class LifecycleService {
     await this.consume(token, 'reset', async (c, tenant, user) => {
       await c.query(`update users set password_hash = $2 where id = $1`, [user.id, hash]);
       await this.auth.revokeAll(c, user.id);
-      await c.query(`insert into audit_log(tenant_id,user_id,action,target) values($1,$2,'user.password_reset',$3)`, [tenant.id, user.id, user.id]);
+      await writeAudit(c, tenant.id, user.id, 'user.password_reset', user.id);
     });
     return { ok: true };
   }
@@ -214,8 +215,7 @@ export class LifecycleService {
     return r.rows[0];
   }
 
-  private audit(c: PoolClient, ctx: RequestCtx, action: string, target: string, meta?: object) {
-    return c.query(`insert into audit_log(tenant_id,user_id,action,target,meta) values($1,$2,$3,$4,$5)`,
-      [ctx.tenantId, ctx.actor.id, action, target, meta ?? null]);
+  private audit(c: PoolClient, ctx: RequestCtx, action: string, target: string, meta?: Record<string, unknown>) {
+    return writeAudit(c, ctx.tenantId, ctx.actor.id, action, target, meta);
   }
 }

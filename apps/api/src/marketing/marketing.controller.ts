@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Get, Post } from '@nestjs/common';
 import { z } from 'zod';
 import { Can, Ctx, RequestCtx } from '../auth/decorators';
 import { MarketingService } from './marketing.service';
@@ -21,6 +21,19 @@ export class MarketingController {
   segment(@Ctx() ctx: RequestCtx, @Body() body: unknown) {
     const b = z.object({ description: z.string().min(3).max(500) }).parse(body);
     return this.m.buildSegment(ctx.tenantId, ctx.actor, b.description);
+  }
+
+  /** C23 · This month's AI usage: quota, what is left, cost and the split by feature. */
+  @Get('usage') @Can('ai:use')
+  usage(@Ctx() ctx: RequestCtx) {
+    return this.m.usage(ctx.tenantId);
+  }
+
+  /** C21 · Next best action for one lead: rules always, AI-phrased when it can be. */
+  @Post('next-action') @Can('lead:read')
+  nextAction(@Ctx() ctx: RequestCtx, @Body() body: unknown) {
+    const b = z.object({ leadId: z.string().uuid() }).parse(body);
+    return this.m.nextAction(ctx.tenantId, ctx.actor, b.leadId);
   }
 
   @Post('reply-suggestions') @Can('message:send')

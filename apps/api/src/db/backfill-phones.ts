@@ -1,6 +1,7 @@
 import { config } from 'dotenv';
 import { resolve } from 'path';
 import { Client } from 'pg';
+import { errorType } from '../common/log-sanitizer';
 import { normalizePhone, regionOf } from '../common/phone';
 
 config({ path: resolve(__dirname, '../../../../.env') });
@@ -28,10 +29,10 @@ async function main() {
     for (const l of leads) {
       seen++;
       const n = normalizePhone(l.phone, region);
-      if (!n.valid) { unparseable++; console.warn(`  ? ${l.id}: cannot parse "${l.phone}" as ${region} — left as is`); continue; }
+      if (!n.valid) { unparseable++; console.warn(`  ? ${l.id}: cannot parse phone as ${region} — left as is`); continue; }
       if (n.e164 === l.phone) continue;
       changed++;
-      console.log(`  ${dry ? 'would set' : 'set'} ${l.id}: "${l.phone}" -> ${n.e164}`);
+      console.log(`  ${dry ? 'would update' : 'updated'} phone for lead ${l.id}`);
       if (!dry) await c.query(`update leads set phone = $1, updated_at = now() where id = $2`, [n.e164, l.id]);
     }
   }
@@ -41,4 +42,7 @@ async function main() {
   if (unparseable) console.log('Unparsed numbers stay exactly as they were; fix them in the app or set the tenant default region.');
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+main().catch((e) => {
+  console.error(`Phone backfill failed (${errorType(e)}).`);
+  process.exit(1);
+});

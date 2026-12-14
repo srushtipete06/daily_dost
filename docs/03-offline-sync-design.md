@@ -22,7 +22,12 @@ Goal: the app is fully usable with no internet; when online, devices converge wi
 
 HLC string: `<13-digit wall ms>-<4-digit counter>-<nodeId>`; lexicographic comparison = causal-ish ordering; tolerant of clock skew (a device with a wrong clock cannot "win forever" because the HLC advances from the max seen).
 
-The pull cursor is `change_log.seq` (a monotonic bigserial per database); rows themselves carry no sequence column.
+The pull cursor is `change_log.seq` (a database-wide bigserial); rows themselves carry no sequence column.
+Writes for a tenant acquire a transaction-scoped advisory lock before changing sync rows, and the
+change-log trigger allocates the sequence only after acquiring that same lock. This prevents a
+transaction from committing a lower tenant cursor after a client has advanced past it.
+The lock is acquired before synced-row updates in the API to avoid a compaction/read deadlock;
+it serializes a tenant's sync writes, so transactions holding it should remain short.
 
 ## 3. Protocol
 
@@ -50,6 +55,42 @@ Returns changes with `seq > cursor` for rows **visible to this user**:
 ```
 Visibility transitions: if a lead moves from user A to B, the server emits for A a `deleted:true, reason:"scope"` change (local removal, not a real delete) and for B the row. Implemented by writing a change_log entry that carries `visible_to_before/after` owner ids.
 
+The client also sends its stable `deviceId`. If its cursor is below the tenant's
+`compacted_through_seq`, the API responds with HTTP 410 and
+`{ "error":"resync_required", "baseCursor":<seq>, "resyncId":"<uuid>" }`.
+The client clears cached synced rows, keeps its HLC/device identity and unsent outbox, then
+rebuilds from `baseCursor` through the normal paged pull. Pending edits are overlaid on pulled rows.
+An operator-requested resync is scoped by tenant, user, and device and is acknowledged only when
+that device starts from the advertised baseline cursor.
+Legacy clients that do not send a device ID receive the existing HTTP 426 upgrade response
+instead of an unhandled 410; they must update before a compacted cursor can be recovered.
+
+### Change-log compaction and maintenance
+
+Migration `0010_change_log_compaction.sql` adds the RLS-protected tenant cursor floor and
+per-device resync requests. Compaction takes the tenant write barrier and allocates a sequence
+fence after all earlier tenant writes have committed. Every prior device cursor is below that
+fence; compaction removes that tenant's log rows through the fence and appends a current-state
+baseline above it. Baselines include tombstoned rows and use the current parent-lead owner for notes and
+messages, so a device rebuilding cannot regain stale ownership. `applied_mutations` is not touched.
+Partitioning is not enabled; it requires benchmark evidence.
+
+Manual commands (provisional operational interface; scheduling, retention interval, and
+operator authorization/UX still require product and operations decisions):
+
+```sh
+npm run db:compact-change-log -w @simplecrm/api -- <tenant-uuid> --confirm-tenant=<tenant-uuid>
+npm run db:resync-device -w @simplecrm/api -- <tenant-uuid> <user-uuid> <device-id>
+```
+
+They use `DATABASE_URL` with a non-superuser role subject to tenant RLS. Compaction is explicit;
+no retention period or automatic schedule is currently defined. To run the reproducible
+10-million-row benchmark, use a dedicated local database whose name contains `a22`, apply
+migrations through 0010, then set `A22_BENCH_DATABASE_URL` and run
+`npm run db:benchmark-change-log -w @simplecrm/api`. Benchmark work is rolled back; sequence
+gaps are expected. Database integration tests use `A22_TEST_DATABASE_URL` against a migrated,
+non-superuser test database.
+
 ### Client engine (`packages/sync`)
 ```
 mutate(entity,id,patch) → apply locally (merge with own clocks) → append to outbox → schedule sync
@@ -58,11 +99,24 @@ sync():  push outbox in order (batches of 100) → on applied remove from outbox
 ```
 Pending local edits are re-applied over pulled rows, so a pull never "un-does" something the user typed offline.
 
+Initial pulls persist an `initialSyncInProgress` marker and the numeric cursor after each atomic page
+application. A restarted client resumes from that cursor and reports per-attempt page/change counts,
+cursor, and whether the run resumed; the pull API does not provide a total for percentage progress.
+Explicit remote wipes securely clear local rows, outbox, and sync metadata before reporting the wiped state.
+
 ## 4. Conflicts and edge cases
+The sync engine includes each edited field's observed base clock in the mutation. The server records
+a conflict only when the current server clock has advanced beyond that observed clock (or the client
+observed no clock) and the values differ. Matching clocks mean the edit was based on the latest
+version and is an ordinary sequential edit; a base clock ahead of the server is not a conflict.
+Clients that omit base clocks remain compatible, but their writes do not produce conflict records
+because the server cannot establish whether the value was stale. Values written before A21 did not
+retain per-field authorship, so their losing actor is reported as null rather than guessed.
+
 | Case | Behaviour |
 |---|---|
-| Same field edited on 2 devices | Higher HLC wins; the loser value is kept in `activity` as "overwritten" for transparency (MVP: log) |
-| Stage moved to Won on A, Lost on B | LWW decides; both transitions appended to stage history; manager notified (S: conflict inbox) |
+| Same field edited from a stale base on 2 devices | Higher HLC wins; the losing value, actor, HLC and server timestamp are kept in conflict history |
+| Stage moved to Won on A, Lost on B | LWW decides; accepted transitions are appended to stage history and a stale-base loser is kept in conflict history; conflict inbox UI is deferred |
 | Edit to a row deleted elsewhere | Delete wins unless edit HLC > delete HLC and tenant setting `undelete_on_edit` (default off) |
 | Lead reassigned while rep edits offline | On push, permission check fails for old owner → `rejected: scope`; client drops the edit and shows notice; edit is stored in activity as a note draft so nothing is silently lost |
 | Duplicate phone from two offline devices | Both create rows (different ids); server flags `duplicate_of` candidates; user merges (FR-LEAD-07) |
@@ -96,3 +150,10 @@ CRM rows are small records with mostly one editor at a time; field-level LWW giv
 - Property tests: random interleavings of mutations on 3 simulated devices → all converge to identical state.
 - Airplane-mode e2e script on desktop and mobile.
 - Fault injection: kill during push, duplicate delivery, out-of-order delivery.
+
+A23 runs the same 1,000 seeded scenarios against `MemoryAdapter` and the real Dexie adapter using
+isolated fake IndexedDB databases. The current Node test setup cannot execute the real
+`expo-sqlite` adapter: it requires Expo's native SQLite module and native runtime. Developer 3
+must provide an Expo/native test job or another supported real-SQLite harness, then run this shared
+property contract against three isolated `SqliteAdapter` databases. A mocked SQLite adapter does
+not satisfy the A23 acceptance criterion.

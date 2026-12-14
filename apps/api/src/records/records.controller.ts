@@ -50,7 +50,7 @@ export class RecordsController {
       const r = (await c.query(`select * from ${d.table} where id = $1 and deleted_at is null`, [id])).rows[0];
       const owner = r?.[d.ownerField.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase())];
       if (!r || !canOnRow(ctx.actor, `${d.resource}:read` as Permission, owner)) throw new NotFoundException();
-      return rowToSync(entity, r);
+      return rowToSync(entity, r, ctx.actor);
     });
   }
 
@@ -71,16 +71,14 @@ export class RecordsController {
 
   private async write(ctx: RequestCtx, entity: string, rowId: string, op: 'upsert' | 'delete', patch?: Record<string, unknown>) {
     const d = this.def(entity);
-    const after: Array<() => void> = [];
     const result = await this.db.tx(ctx.tenantId, async (c) => {
       const res = await this.sync.applyMutation(c, ctx.tenantId, ctx.actor,
-        { id: `rest-${uuidv7()}`, entity, rowId, op, patch, hlc: serverClock.next() }, after);
+        { id: `rest-${uuidv7()}`, entity, rowId, op, patch, hlc: serverClock.next() }, ctx.requestId);
       if (res.status === 'rejected') return res;
       const r = (await c.query(`select * from ${d.table} where id = $1`, [rowId])).rows[0];
-      return { ...res, row: r ? rowToSync(entity, r) : null };
+      return { ...res, row: r ? rowToSync(entity, r, ctx.actor) : null };
     });
     if (result.status === 'rejected') throw new BadRequestException(`rejected: ${result.reason}`);
-    after.forEach((f) => f());
     return result;
   }
 }

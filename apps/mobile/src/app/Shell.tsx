@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, Text, View } from 'react-native';
 import { can } from '@simplecrm/shared';
 import { useSyncEngine } from '../sync/engine';
 import { t } from '../ui/theme';
@@ -27,6 +27,10 @@ export function Shell({ sess, onSignOut }: { sess: Sess; onSignOut: () => void }
   if (!current) return <Text style={{ padding: t.s[5], color: t.muted }}>This account has no screens it may open.</Text>;
 
   const offline = sync.status.s === 'offline' || sync.status.s === 'error';
+  const initialSyncProgress = sync.progress?.phase === 'initial'
+    && (sync.progress.state === 'started' || sync.progress.state === 'page')
+    ? sync.progress
+    : null;
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
@@ -36,6 +40,21 @@ export function Shell({ sess, onSignOut }: { sess: Sess; onSignOut: () => void }
             Working offline{sync.status.p ? ` · ${sync.status.p} change${sync.status.p === 1 ? '' : 's'} waiting to sync` : ' · everything is saved on this phone'}
           </Text>
         </View>)}
+      {initialSyncProgress && (
+        <View
+          accessible
+          accessibilityRole="progressbar"
+          accessibilityLabel={`Initial sync: ${initialSyncProgress.rowsProcessed} records across ${initialSyncProgress.pagesProcessed} pages`}
+          accessibilityLiveRegion="polite"
+          style={{ flexDirection: 'row', alignItems: 'center', gap: t.s[2], paddingVertical: t.s[2], paddingHorizontal: t.s[4] }}
+        >
+          <ActivityIndicator size="small" color={t.brand} />
+          <Text style={{ color: t.muted, fontSize: t.text.sm }}>
+            Initial sync · {initialSyncProgress.rowsProcessed.toLocaleString()} records · {initialSyncProgress.pagesProcessed} pages
+            {initialSyncProgress.hasMore ? ' · loading more' : ' · finishing'}
+          </Text>
+        </View>
+      )}
 
       <View style={{ flex: 1 }}>
         <current.Screen sync={sync} onSignOut={onSignOut} openLead={setOpenLead} openLeadId={openLeadId} />
