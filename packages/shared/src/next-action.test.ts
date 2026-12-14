@@ -43,3 +43,24 @@ describe('C21 · next best action (rules)', () => {
     expect(r.every((a) => (SIGNAL_NAMES as readonly string[]).includes(a.signal))).toBe(true);
   });
 });
+
+describe('C25 · signals from the device’s own rows', () => {
+  const now = Date.UTC(2026, 11, 14, 12);
+  const h = (hoursAgo: number) => `${now - hoursAgo * 3_600_000}-0000-dev`;
+  const iso = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+  it('reads contact, the unanswered message, stage age and overdue tasks like the server', async () => {
+    const { signalsFromRows } = await import('./next-action');
+    const s = signalsFromRows(
+      { id: 'L', _clocks: { name: h(24 * 30) }, stage: 'Proposal', temp: 'Hot', valueMinor: 500, currency: 'INR', nextAction: '' },
+      {
+        notes: [{ id: 'n', _clocks: { body: h(24 * 4) }, kind: 'call' }, { id: 'p', _clocks: { body: h(1) }, kind: 'note' }],
+        messages: [{ id: 'm', _clocks: {}, direction: 'in', createdAt: iso(5) }],
+        tasks: [{ id: 't', _clocks: {}, status: 'open', dueAt: iso(2) }, { id: 'u', _clocks: {}, status: 'done', dueAt: iso(2) }],
+        stageHistory: [{ id: 's', _clocks: {}, at: iso(24 * 16) }],
+      },
+      { wonStage: 'Won', lostStage: 'Lost' }, now);
+    expect(s).toMatchObject({ daysSinceContact: 0, unansweredInbound: true, overdueTasks: 1, daysInStage: 16, ageDays: 30, hasNextAction: false, closed: false });
+    expect(Math.round(s.hoursSinceInbound!)).toBe(5);
+    expect(ruleNextActions(s)[0].signal).toBe('unanswered_inbound');
+  });
+});

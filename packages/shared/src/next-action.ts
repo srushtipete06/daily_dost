@@ -94,3 +94,46 @@ export function ruleNextActions(s: LeadSignals): NextAction[] {
   const seen = new Set<ActionKind>();
   return out.sort((a, b) => b.priority - a.priority).filter((a) => !seen.has(a.action) && seen.add(a.action)).slice(0, 3);
 }
+
+// ------------------------------------------------------------------ C25 · on the device
+
+type Row = { id: string; _clocks?: Record<string, string>; deletedAt?: unknown } & Record<string, unknown>;
+const DAY = 86_400_000;
+const firstWrite = (r: Row) => {
+  const walls = Object.values(r._clocks ?? {}).map((h) => Number(String(h).split('-')[0])).filter(Number.isFinite);
+  return walls.length ? Math.min(...walls) : NaN;
+};
+const at = (v: unknown) => (typeof v === 'string' ? Date.parse(v) : NaN);
+
+/**
+ * C25 · The same signals the server computes (MarketingService.leadSignals), from the rows this
+ * device already holds, so next steps can be suggested offline or when AI is unavailable. It can
+ * be a little behind the server — it only knows what has synced — and says nothing it cannot see.
+ */
+export function signalsFromRows(
+  lead: Row,
+  rows: { notes?: Row[]; messages?: Row[]; tasks?: Row[]; stageHistory?: Row[] },
+  ws: { wonStage: string; lostStage: string },
+  now = Date.now(),
+): LeadSignals {
+  const live = (r: Row) => !r.deletedAt;
+  const msgs = (rows.messages ?? []).filter(live)
+    .map((m) => ({ dir: m.direction, t: Number.isFinite(at(m.createdAt)) ? at(m.createdAt) : firstWrite(m) }))
+    .filter((m) => Number.isFinite(m.t)).sort((a, b) => b.t - a.t);
+  const calls = (rows.notes ?? []).filter(live).filter((n) => n.kind === 'call' || n.kind === 'meeting').map(firstWrite).filter(Number.isFinite);
+  const contact = Math.max(msgs[0]?.t ?? 0, ...calls, 0);
+  const stageAt = Math.max(0, ...(rows.stageHistory ?? []).filter(live).map((h) => at(h.at)).filter(Number.isFinite));
+  const created = firstWrite(lead);
+  const inbound = msgs[0]?.dir === 'in';
+  const overdue = (rows.tasks ?? []).filter(live).filter((t) => t.status !== 'done' && at(t.dueAt) < now).length;
+  const days = (t: number) => (Number.isFinite(t) && t > 0 ? Math.floor((now - t) / DAY) : null);
+  const stage = String(lead.stage ?? '');
+  return {
+    stage, closed: stage === ws.wonStage || stage === ws.lostStage, temp: String(lead.temp ?? ''),
+    valueMinor: Number(lead.valueMinor ?? 0), currency: String(lead.currency ?? ''),
+    daysSinceContact: contact ? days(contact) : null,
+    unansweredInbound: inbound, hoursSinceInbound: inbound ? (now - msgs[0].t) / 3_600_000 : null,
+    daysInStage: days(stageAt || created), overdueTasks: overdue,
+    hasNextAction: typeof lead.nextAction === 'string' && !!lead.nextAction.trim(), ageDays: days(created),
+  };
+}

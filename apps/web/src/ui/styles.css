@@ -61,6 +61,12 @@ h2{font-size:var(--t-lg)}
 .note .btn{margin-left:var(--s1)}
 
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-xl);padding:19px;box-shadow:var(--shadow)}
+/* B16 · AI usage */
+.meter{height:10px;background:var(--surface-2);border-radius:var(--r-pill);overflow:hidden;margin:var(--s2) 0}
+.meter div{height:100%;background:var(--brand)}
+.meter div.hot{background:var(--danger)}
+.usage{width:100%;border-collapse:collapse;margin-top:var(--s3);font-size:var(--t-sm)}
+.usage th,.usage td{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
 .panel h2{margin:0 0 var(--s4)}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--s3);margin-bottom:var(--s5)}
 .stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:var(--s4);box-shadow:var(--shadow)}

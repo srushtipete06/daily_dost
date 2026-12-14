@@ -5,6 +5,8 @@ import type { Lead, Message, Note, Task } from '../../app/types';
 import { engine, useChildRows, useRows } from '../../sync/store';
 import { money } from '../../ui/format';
 import { LostReasonDialog } from './LostReasonDialog';
+import { aiCall, AiError } from '../../app/ai';
+import { NextSteps } from './NextSteps';
 
 const CSW_MS = 24 * 3600 * 1000;
 const when = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -37,6 +39,8 @@ export function LeadDrawer({ id, role, userId, onClose }: { id: string; role: Ro
   const [taskDue, setTaskDue] = useState('');
   const [reply, setReply] = useState('');
   const [notice, setNotice] = useState('');
+  const [ideas, setIdeas] = useState<{ summary: string; replies: string[] } | null>(null);
+  const [ideasMsg, setIdeasMsg] = useState('');
 
   const timeline = useMemo(
     () => buildTimeline({ notes: notes as never, messages: msgs as never, stageHistory: history as never, tasks: tasks as never }),
@@ -120,6 +124,9 @@ export function LeadDrawer({ id, role, userId, onClose }: { id: string; role: Ro
             </div>
           </form>)}
 
+        {/* B16 · C21: suggested next steps, AI or rules or this device (C25) */}
+        <NextSteps lead={lead as never} />
+
         <div className="note">
           <b>Next action</b>
           {edit
@@ -154,6 +161,24 @@ export function LeadDrawer({ id, role, userId, onClose }: { id: string; role: Ro
               <input value={reply} onChange={(e) => setReply(e.target.value)} placeholder={inWindow ? 'Type a reply…' : 'Outside 24h window: use a template'} disabled={!inWindow} aria-label="WhatsApp reply" />
               <button className="btn primary" disabled={!inWindow}>Send</button>
             </form>
+            {msgs.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <button className="btn ghost" onClick={async () => {
+                  setIdeasMsg(''); setIdeas(null);
+                  try { setIdeas(await aiCall('/v1/marketing/ai/reply-suggestions', { leadId: id })); }
+                  catch (e) { setIdeasMsg(e instanceof AiError ? e.message : 'Could not get reply ideas.'); }
+                }}>Suggest replies</button>
+                {ideasMsg && <div><small>{ideasMsg}</small></div>}
+                {ideas && (
+                  <div aria-live="polite"><small>{ideas.summary}</small>
+                    {ideas.replies.map((r) => (
+                      <div key={r} className="row-inline" style={{ marginTop: 6 }}>
+                        <span style={{ flex: 1 }}>{r}</span>
+                        <button className="btn" disabled={!inWindow} onClick={() => setReply(r)}>Use</button>
+                      </div>))}
+                    <small>Ideas only: you edit and send.</small>
+                  </div>)}
+              </div>)}
             {!inWindow && <small>Free-form replies are allowed for 24h after the customer messages. Template sending is available from Marketing.</small>}
           </div>)}
 
