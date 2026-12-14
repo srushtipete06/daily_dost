@@ -62,13 +62,20 @@ components:
         op: { type: string, enum: [upsert, delete] }
         patch: { type: object, additionalProperties: true }
         hlc: { type: string, pattern: '^\d{13}-\d{4}-.+$' }
+        baseClocks:
+          type: object
+          description: |
+            Optional field clocks observed when this mutation was created. New clients send one
+            entry per patched field (null means no field clock was observed). The server uses
+            a newer current field clock to distinguish stale edits from sequential ones.
+          additionalProperties: { type: [string, 'null'], pattern: '^\d{13}-\d{4}-.+$' }
     MutationResult:
       type: object
       required: [id, status]
       properties:
         id: { type: string }
         status: { type: string, enum: [applied, rejected] }
-        reason: { type: string, enum: [forbidden, unknown_entity, clock_skew, conflict, invalid] }
+        reason: { type: string, enum: [forbidden, unknown_entity, clock, invalid, scope, offline_expired], description: '`offline_expired` (A10) - made while the device had been offline past the tenant window.' }
     TenantSettings:
       type: object
       description: A16 · Per-tenant configuration. Stages are data, not a compiled-in enum.
@@ -125,6 +132,37 @@ components:
               reason: { type: string }
               duplicateOf: { type: string, format: uuid }
               name: { type: string }
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        userId: { type: string, format: uuid }
+        userName: { type: string }
+        deviceId: { type: string }
+        platform: { type: string, enum: [web, desktop, mobile] }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        onlineAuthAt: { type: string, format: date-time }
+        offlineUntil: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time, nullable: true }
+    AdminUser:
+      type: object
+      description: A9. `status` is derived - deactivated, invited (no password yet) or active.
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { type: string, enum: [owner, sales_manager, sales_exec, marketing_manager, viewer] }
+        managerId: { type: string, format: uuid, nullable: true }
+        status: { type: string, enum: [active, invited, deactivated] }
+        invitedAt: { type: string, format: date-time, nullable: true }
+        lastLoginAt: { type: string, format: date-time, nullable: true }
+        deactivatedAt: { type: string, format: date-time, nullable: true }
+        wipeRequestedAt: { type: string, format: date-time, nullable: true }
+        invite:
+          type: object
+          description: Present when an invite was just sent.
+          properties: { sent: { type: boolean }, expiresAt: { type: string, format: date-time } }
     Session:
       type: object
       required: [accessToken, refreshToken, expiresIn, offlineSessionDays, user]
@@ -251,7 +289,10 @@ paths:
       tags: [auth]
       security: []
       summary: Rotate a refresh token.
-      description: Single use. Presenting a rotated token revokes the whole family (reuse detection).
+      description: |
+        Single use. Presenting a rotated token revokes the whole family (reuse detection).
+        A9: for a deactivated user the 401 body is `{ error: user_disabled, wipe }`; with `wipe: true`
+        the client must destroy its local data. A10: for a revoked device it is `{ error: device_revoked }`.
       requestBody:
         required: true
         content:
@@ -263,6 +304,96 @@ paths:
       responses:
         '201': { description: New token pair., content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/auth/invite/accept:
+    post:
+      tags: [auth]
+      security: []
+      summary: Accept an invite, set a password and sign in.
+      description: |
+        A9. The token comes from the invite email link and works once, for 7 days. Only the newest
+        invite for a user works. Rate-limited to 10 a minute per address.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string, description: '`<tenantId>.<id>.<secret>`' }
+                password: { type: string, format: password, minLength: 10, maxLength: 200 }
+                deviceId: { type: string }
+      responses:
+        '201': { description: Signed in., content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '400': { description: 'Validation failed, or `invalid_token` (unknown, used, expired or superseded).', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: Too many attempts. }
+  /v1/auth/password/forgot:
+    post:
+      tags: [auth]
+      security: []
+      summary: Email a password-reset link.
+      description: |
+        A9. Always answers 202 with the same body, whether or not the workspace or address exists,
+        and does not wait for the mail. The link works once, for 1 hour. Rate-limited to 5 a minute.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant, email]
+              properties: { tenant: { type: string, description: Workspace slug. }, email: { type: string, format: email } }
+      responses:
+        '202': { description: Accepted. If the address has an active account, a link is on its way. }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '429': { description: Too many attempts. }
+  /v1/auth/password/reset:
+    post:
+      tags: [auth]
+      security: []
+      summary: Set a new password with a reset link.
+      description: A9. Ends every existing session of the user (all refresh tokens are revoked).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, format: password, minLength: 10, maxLength: 200 }
+      responses:
+        '201': { description: Password changed. Sign in again. }
+        '400': { description: 'Validation failed, or `invalid_token`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { description: Too many attempts. }
+  /v1/devices:
+    get:
+      tags: [auth]
+      summary: Devices that hold a session. Your own; with `user:manage`, anyone's.
+      description: |
+        A10. A device is registered on its first sign-in; every online sign-in (login, refresh,
+        invite accept) restarts its offline window, so `offlineUntil` is when it must next reach the
+        server. `?userId=` (someone else) and `?all=1` need `user:manage`.
+      parameters:
+        - { name: userId, in: query, schema: { type: string, format: uuid } }
+        - { name: all, in: query, schema: { type: string, enum: ['1', 'true'] } }
+      responses:
+        '200': { description: Devices, most recently seen first., content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Device' } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/devices/{id}/revoke:
+    post:
+      tags: [auth]
+      summary: Sign one device out. Your own, or anyone's with `user:manage`.
+      description: |
+        A10. Revokes that device's refresh tokens. Its next refresh and its next push answer 401
+        `{ error: device_revoked }`; the user's other devices are untouched. A password sign-in on
+        the device admits it again.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Revoked. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such device. }
   /v1/auth/logout:
     post:
       tags: [auth]
@@ -305,6 +436,48 @@ paths:
         '400': { $ref: '#/components/responses/ValidationFailed' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '426': { $ref: '#/components/responses/UpgradeRequired' }
+  /v1/sync/conflicts:
+    get:
+      tags: [sync]
+      summary: Paginated conflicts for rows currently visible to this actor.
+      description: |
+        Read-only feed of losing field values from mutations whose observed base clock is older
+        than the current server clock. Matching or future base clocks are not conflicts. Phone and
+        email losing values are masked for viewers. Older clients may omit baseClocks; their
+        mutations remain accepted but cannot be classified as conflicts.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 512 } }
+      responses:
+        '200':
+          description: Conflict records ordered by creation time, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, entity, rowId, field, losingValue, losingActorId, losingHlc, timestamp]
+                      properties:
+                        id: { type: string, format: uuid }
+                        entity: { type: string, enum: [leads, tasks, notes, messages] }
+                        rowId: { type: string, format: uuid }
+                        field: { type: string }
+                        losingValue: {}
+                        losingActorId:
+                          type: [string, 'null']
+                          format: uuid
+                          description: Null when the prior value predates A21 authorship tracking or was system-authored.
+                        losingHlc: { type: string, pattern: '^\d{13}-\d{4}-.+$' }
+                        timestamp: { type: string, format: date-time }
+                  nextCursor: { type: [string, 'null'] }
+                  hasMore: { type: boolean }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/sync/pull:
     get:
       tags: [sync]
@@ -565,27 +738,74 @@ paths:
       tags: [admin]
       summary: List workspace users. Requires `user:manage`.
       responses:
-        '200': { description: Users., content: { application/json: { schema: { type: array, items: { type: object, additionalProperties: true } } } } }
+        '200': { description: Users., content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AdminUser' } } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
     post:
       tags: [admin]
-      summary: Create a user. Requires `user:manage`.
+      summary: Create a user, by email invite or with a password. Requires `user:manage`.
+      description: |
+        A9. Without `password` the user is created as `invited` and emailed a link to set their own;
+        the response carries `invite: { sent, expiresAt }`. If the mail could not be sent the user
+        still exists and `sent` is false: resend with `POST /v1/admin/users/{id}/invite`.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name, email, role, password]
+              required: [name, email, role]
               properties:
                 name: { type: string }
                 email: { type: string, format: email }
-                role: { type: string, enum: [owner, manager, sales_exec, marketing, viewer] }
-                password: { type: string, format: password }
+                role: { type: string, enum: [owner, sales_manager, sales_exec, marketing_manager, viewer] }
+                password: { type: string, format: password, minLength: 10, description: Omit to send an invite instead. }
+                managerId: { type: string, format: uuid, nullable: true }
       responses:
-        '201': { description: Created., content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '201': { description: Created., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
         '400': { $ref: '#/components/responses/ValidationFailed' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: '`email_taken`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/admin/users/{id}/invite:
+    post:
+      tags: [admin]
+      summary: Send a fresh invite link. Requires `user:manage`.
+      description: A9. Retires any earlier invite link for the user. Only for users still `invited`.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Sent (or `invite.sent` false if the mail failed). }
+        '400': { description: '`not_invited`: the user has already set a password.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
+  /v1/admin/users/{id}/deactivate:
+    post:
+      tags: [admin]
+      summary: Deactivate a user, optionally wiping their devices. Requires `user:manage`.
+      description: |
+        A9. Refused on the user's next request (401 `user_disabled`), every refresh token revoked,
+        open invite/reset links retired. With `wipe: true` each of their devices receives
+        `wipe: true` on its next sync pull (or in the 401 body of its next refresh) and destroys its
+        local copy. Their leads keep their owner: reassign them separately. You cannot deactivate
+        yourself or the last active owner.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { wipe: { type: boolean, default: false } } }
+      responses:
+        '201': { description: Deactivated., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        '400': { description: '`cannot_deactivate_self` or `last_owner`.', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
+  /v1/admin/users/{id}/reactivate:
+    post:
+      tags: [admin]
+      summary: Reactivate a deactivated user. Requires `user:manage`.
+      description: A9. Also clears a pending wipe. The user signs in again with their password.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '201': { description: Reactivated., content: { application/json: { schema: { $ref: '#/components/schemas/AdminUser' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such user. }
 
   /v1/admin/users/{id}/role:
     patch:
@@ -722,6 +942,81 @@ paths:
         '201': { description: Segment and matching count., content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { description: Tenant AI quota exhausted., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/marketing/ai/usage:
+    get:
+      tags: [marketing]
+      summary: This month's AI usage, quota and cost. Requires `ai:use`.
+      description: |
+        C23. `used` counts requests that reached the model (`ok` and `invalid_output`); cached answers
+        and failures are listed but do not use quota. `costMicro` is in micro-dollars, priced by
+        AI_PRICE_IN_MICRO_PER_TOKEN / AI_PRICE_OUT_MICRO_PER_TOKEN.
+      responses:
+        '200':
+          description: Usage.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  quota: { type: integer }
+                  used: { type: integer }
+                  remaining: { type: integer }
+                  resetsAt: { type: string, format: date-time }
+                  costMicro: { type: integer }
+                  models: { type: object, properties: { small: { type: string }, large: { type: string } } }
+                  byFeature:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        feature: { type: string }
+                        runs: { type: integer }
+                        cached: { type: integer }
+                        failures: { type: integer }
+                        tokensIn: { type: integer }
+                        tokensOut: { type: integer }
+                        costMicro: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/marketing/ai/next-action:
+    post:
+      tags: [marketing]
+      summary: Up to three next steps for a lead, each citing its signal. Requires `lead:read` on the lead.
+      description: |
+        C21. Deterministic rules always answer (`source: rules`); with AI on, the model may reword and
+        reorder them (`source: ai`) but only around signals the rules found. When AI is off, out of
+        quota (429 from the gateway), down or wrong, the rules' answer comes back with `fallback` set to
+        the reason — this route does not fail because AI did.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [leadId], properties: { leadId: { type: string, format: uuid } } }
+      responses:
+        '201':
+          description: Suggestions.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  leadId: { type: string, format: uuid }
+                  source: { type: string, enum: [rules, ai] }
+                  fallback: { type: string, description: 'Why AI was not used: ai_not_enabled, ai_quota_exhausted, ai_disabled, ai_unavailable, ai_invalid_output, ai_cited_unknown_signal.' }
+                  generatedAt: { type: string, format: date-time }
+                  signals: { type: object, additionalProperties: true }
+                  suggestions:
+                    type: array
+                    maxItems: 3
+                    items:
+                      type: object
+                      properties:
+                        action: { type: string }
+                        title: { type: string }
+                        why: { type: string }
+                        signal: { type: string, enum: [last_contact, unanswered_inbound, stage_age, overdue_tasks, no_next_action, temperature, value, new_lead] }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such lead. }
   /v1/marketing/ai/reply-suggestions:
     post:
       tags: [marketing]

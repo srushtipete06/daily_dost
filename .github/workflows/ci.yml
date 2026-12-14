@@ -34,6 +34,9 @@ jobs:
       WA_VERIFY_TOKEN: vt
       WA_APP_SECRET: ci-wa-app-secret
       AI_PROVIDER: none
+      # A9: invite and reset mails land here; the black-box suite reads the links back.
+      MAILER_TRANSPORT: log
+      MAILER_OUTBOX_DIR: /tmp/simplecrm-mail
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -48,6 +51,12 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+      - name: Bundle budget (B28)
+        run: node scripts/check-bundle.mjs
+
+      - name: Lead list over 50k leads (B28)
+        run: node scripts/bench-leads.mjs
 
       - name: Migrate, seed and normalise phone numbers
         run: |

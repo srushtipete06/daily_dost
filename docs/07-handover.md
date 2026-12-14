@@ -319,14 +319,14 @@ Owns M14 (done), M1, M4b, M4c, M4d, M8c, M10.
 
 | # | Task | d | Sprint | Status | Notes |
 |---|---|---|---|---|---|
-| A9 | User lifecycle: invite, password reset, deactivate + remote wipe, email adapter | 4 | S3 | **next** | schema is already in migration `0003`; pull now delivers the wipe flag and clears it, and a role change sets it (§2.5); see §6.4 |
-| C2 | Mobile auth hardening: refresh rotation, SecureStore, biometric/PIN, offline session | 3 | S3 | **next** | mobile still has no refresh rotation — `accessTokenOf` returns a stale token |
-| A10 | Device registry + offline-session enforcement | 3 | S5 | open | |
-| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | open | |
+| A9 | User lifecycle: invite, password reset, deactivate + remote wipe, email adapter | 4 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no web screens for accept/reset yet; a deactivation wipe stays set so every device gets it, a role-change wipe is still cleared on the first pull |
+| C2 | Mobile auth hardening: refresh rotation, SecureStore, biometric/PIN, offline session | 3 | S3 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; not yet tried on a device |
+| A10 | Device registry + offline-session enforcement | 3 | S5 | **in review** | branch `Dev2/a9-c2-a10-auth-and-devices`; no screens yet |
+| B3 | Session hardening: offline countdown, forced re-auth | 2 | S9 | **in review** | branch `Dev2/b3-web-session-hardening`; token review in 06 |
 | B25 | Desktop app lock (PIN) + encrypted local store key | 2 | S8 | open | |
 | C3 | SQLCipher-encrypted SQLite + key in the keychain | 2 | S3 | open | |
-| B5 B6 B9 B28 | Lead list, lead form, won/lost flow, web performance pass | 12 | S4–S5 | open | B5 needs A30's cursor API — ready on the S3 branch |
-| B7 B8 B10 | Kanban, Lead 360, import wizard | 10 | S6–S8 | open | B7 and B8 need A16's tenant stages, now on `main` |
+| B5 B6 B9 B28 | Lead list, lead form, won/lost flow, web performance pass | 12 | S4–S5 | **B5, B9, B28 in review** | `Dev2/b5-lead-list`, then `Dev2/b9-b28-won-lost-and-speed` on it; B6 on `Dev2/b6-lead-form` |
+| B7 B8 B10 | Kanban, Lead 360, import wizard | 10 | S6–S8 | **in review** | branch `Dev2/b7-b8-b10-board-lead360-import` (on B9 + B28); XLSX is "save as CSV" |
 | C4 C9 | Leads on mobile, mobile data performance | 8 | S7–S8 | open | the shell and the lead sheet exist (C1) |
 | B14 C6 | WhatsApp inbox on web and mobile | 9 | S10–S11 | open | needs Dev 3's C19 thread model |
 | B16 C21 C22 C23 C24 C25 | AI screens, next-best-action, scoring, plumbing, evals, fallback | 18 | S9–S13 | blocked | needs an Anthropic key for anything beyond the disabled provider |

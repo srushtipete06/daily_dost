@@ -40,7 +40,8 @@ ok(!rolsuper, `the app connects as a non-superuser (${who})`);
 ok(!rolbypassrls, 'the app role cannot bypass RLS');
 
 const tables = ['users', 'leads', 'tasks', 'notes', 'messages', 'change_log',
-  'applied_mutations', 'campaigns', 'ai_runs', 'audit_log', 'lead_stage_history'];
+  'applied_mutations', 'campaigns', 'ai_runs', 'audit_log', 'lead_stage_history',
+  'user_tokens', 'devices', 'conflict_records'];
 const policies = (await pool.query(
   `select c.relname, c.relrowsecurity, c.relforcerowsecurity, count(p.polname)::int as policies
      from pg_class c left join pg_policy p on p.polrelid = c.oid
@@ -59,6 +60,7 @@ const other = (await pool.query(
    on conflict (slug) do update set name = excluded.name returning id`)).rows[0];
 
 const probeLead = randomUUID();
+const probeConflict = randomUUID();
 await (async () => {
   const c = await pool.connect();
   try {
@@ -70,6 +72,10 @@ await (async () => {
     await c.query(
       `insert into leads(id,tenant_id,name,phone,owner_id) values($1,$2,'Probe Lead','+919000000000',$3)
        on conflict (id) do nothing`, [probeLead, other.id, u.id]);
+    await c.query(
+      `insert into conflict_records(id,tenant_id,entity,row_id,field,losing_value,losing_hlc)
+       values($1,$2,'leads',$3,'name','"hidden"','0000000000010-0000-probe')`,
+      [probeConflict, other.id, probeLead]);
     await c.query(
       `insert into audit_log(tenant_id,user_id,action,target,meta) values($1,$2,'probe.action','probe',$3)`,
       [other.id, u.id, JSON.stringify({ probe: 'hidden' })]);
@@ -86,11 +92,13 @@ await asTenant(demo.id, async (c) => {
   ok(!users.some((u) => u.email === 'probe@rls.test'), "and neither is the other tenant's user");
   const audits = (await c.query('select action, target, meta from audit_log')).rows;
   ok(!audits.some((a) => a.action === 'probe.action'), "the other tenant's audit log is not among the rows");
+  const conflicts = (await c.query('select id from conflict_records')).rows;
+  ok(!conflicts.some((conflict) => conflict.id === probeConflict), "the other tenant's conflict is not among the rows");
 });
 
 console.log('# the same query with no tenant set at all');
 await asTenant(null, async (c) => {
-  for (const t of ['leads', 'users', 'tasks', 'change_log', 'audit_log']) {
+  for (const t of ['leads', 'users', 'tasks', 'change_log', 'audit_log', 'conflict_records']) {
     const n = Number((await c.query(`select count(*)::int as n from ${t}`)).rows[0].n);
     ok(n === 0, `select * from ${t} returns nothing (${n})`);
   }
@@ -142,6 +150,28 @@ await asTenant(demo.id, async (c) => {
   ok(!removed, 'and cannot delete one');
 });
 
+console.log('# conflict records are append-only for the application role (A21)');
+await asTenant(demo.id, async (c) => {
+  const lead = (await c.query(`select id from leads limit 1`)).rows[0];
+  if (!lead) throw new Error('seeded lead required for conflict append-only check');
+  const id = randomUUID();
+  await c.query(
+    `insert into conflict_records(id,tenant_id,entity,row_id,field,losing_value,losing_hlc)
+     values($1,$2,'leads',$3,'name','"loser"','0000000000010-0000-probe')`,
+    [id, demo.id, lead.id]);
+  let rewrote = true;
+  await c.query('savepoint conflict_update');
+  try { await c.query(`update conflict_records set field = 'tampered' where id = $1`, [id]); }
+  catch { rewrote = false; await c.query('rollback to savepoint conflict_update'); }
+  ok(!rewrote, 'the application can append a conflict but cannot rewrite one');
+
+  let removed = true;
+  await c.query('savepoint conflict_delete');
+  try { await c.query(`delete from conflict_records where id = $1`, [id]); }
+  catch { removed = false; await c.query('rollback to savepoint conflict_delete'); }
+  ok(!removed, 'the application cannot delete a conflict');
+});
+
 // Tidy up: the probe tenant's rows, then the tenant itself. The audit row outlives the application
 // role's reach now (0005), so that one is removed with the migration/admin connection.
 await (async () => {
@@ -164,6 +194,7 @@ await (async () => {
   try {
     await admin.query(`select set_config('app.tenant_id', $1, false)`, [other.id]);
     await admin.query('delete from audit_log where tenant_id = $1', [other.id]);
+    await admin.query('delete from conflict_records where tenant_id = $1', [other.id]);
     await admin.query('delete from tenants where id = $1', [other.id]);
   } finally { await admin.end(); }
 })();

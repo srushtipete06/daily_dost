@@ -1,14 +1,17 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { PinoLogger } from 'nestjs-pino';
 import type { PoolClient } from 'pg';
 import {
-  MIN_SYNC_PROTOCOL, SYNC_ENTITIES, SYNC_PROTOCOL, applyPatchLww, camelToSnake, can, canOnRow, isReadOnlyEntity, parseHlc, uuidv7, visibleOwnerIds,
-  type Actor, type Mutation, type Resource, type MutationResult, type Permission, type PulledChange, type PullResponse,
+  MIN_SYNC_PROTOCOL, SYNC_ENTITIES, SYNC_PROTOCOL, applyPatchLww, camelToSnake, can, canOnRow, compareHlc, isReadOnlyEntity, missingLostReason, parseHlc, uuidv7, visibleOwnerIds,
+  type Actor, type ConflictPage, type ConflictRecord, type Mutation, type Resource, type MutationResult, type Permission, type PulledChange, type PullResponse,
   type Page, type PushResponse, type SyncRow,
 } from '@simplecrm/shared';
 import { DbService } from '../db/db.service';
 import { writeAudit } from '../common/audit';
+import { DevicesService } from '../auth/devices.service';
+import { maskViewerSensitiveFields } from '../common/masking';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { normalizePhone } from '../common/phone';
 import { captureUnexpectedException } from '../common/sentry';
@@ -17,6 +20,69 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { logChange, rowToSync, serverClock, serverInsert, serverUpdate, toCol } from './row-store';
 
 const MAX_CLOCK_SKEW_MS = 24 * 3600 * 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CONFLICT_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+interface LosingField {
+  field: string;
+  value: unknown;
+  actorId: string | null;
+  hlc: string;
+}
+
+/** Find overwritten versions only when the mutation was based on a different field clock. */
+export function findLosingFields(
+  current: SyncRow,
+  patch: Record<string, unknown>,
+  incomingHlc: string,
+  baseClocks: Record<string, string | null> | undefined,
+  incomingActorId: string,
+  fieldActors: Record<string, string | null> = {},
+): LosingField[] {
+  if (!baseClocks) return [];
+  const losing: LosingField[] = [];
+  for (const [field, incomingValue] of Object.entries(patch)) {
+    if (!Object.prototype.hasOwnProperty.call(baseClocks, field)) continue;
+    const currentHlc = current._clocks[field];
+    if (
+      !currentHlc ||
+      compareHlc(baseClocks[field] ?? undefined, currentHlc) >= 0 ||
+      isDeepStrictEqual(current[field], incomingValue)
+    ) continue;
+
+    if (compareHlc(incomingHlc, currentHlc) > 0) {
+      losing.push({ field, value: current[field] ?? null, actorId: fieldActors[field] ?? null, hlc: currentHlc });
+    } else {
+      losing.push({ field, value: incomingValue, actorId: incomingActorId, hlc: incomingHlc });
+    }
+  }
+  return losing;
+}
+
+const encodeConflictCursor = (timestamp: string, id: string) =>
+  Buffer.from(`${timestamp}|${id}`).toString('base64url');
+
+function decodeConflictCursor(cursor?: string): { timestamp: string; id: string } | null {
+  if (!cursor) return null;
+  if (cursor.length > 512 || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
+    throw new BadRequestException({ error: 'validation_failed', message: 'invalid cursor' });
+  }
+  const decoded = Buffer.from(cursor, 'base64url').toString();
+  const [timestamp, id, ...extra] = decoded.split('|');
+  const parsedTimestamp = timestamp && CONFLICT_TIMESTAMP_RE.test(timestamp)
+    ? new Date(`${timestamp.slice(0, 19)}Z`)
+    : null;
+  if (
+    Buffer.from(decoded).toString('base64url') !== cursor ||
+    !timestamp || !CONFLICT_TIMESTAMP_RE.test(timestamp) ||
+    !parsedTimestamp || !Number.isFinite(parsedTimestamp.valueOf()) ||
+    parsedTimestamp.toISOString().slice(0, 19) !== timestamp.slice(0, 19) ||
+    !id || !UUID_RE.test(id) || extra.length
+  ) {
+    throw new BadRequestException({ error: 'validation_failed', message: 'invalid cursor' });
+  }
+  return { timestamp, id };
+}
 
 /** Messages are governed by a single `message:send` permission; other entities use CRUD permissions. */
 const permFor = (res: Resource, action: 'create' | 'update' | 'delete'): Permission =>
@@ -88,8 +154,93 @@ export class SyncService {
     private db: DbService,
     private wa: WhatsappService,
     private settings: TenantSettingsService,
+    private devices: DevicesService,
     private readonly log: PinoLogger,
   ) {}
+
+  /** Read conflicts only for target rows currently visible to this actor. */
+  async listConflicts(tenantId: string, actor: Actor, limit = 50, cursor?: string): Promise<ConflictPage> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new BadRequestException({ error: 'validation_failed', message: 'invalid limit' });
+    }
+    const after = decodeConflictCursor(cursor);
+    return this.db.tx(tenantId, async (c) => {
+      const candidates: Array<ConflictRecord & { visibleOwner: string | null }> = [];
+      for (const [entity, def] of Object.entries(SYNC_ENTITIES)) {
+        if (!def.writable.length) continue;
+        const permission = `${def.resource}:read` as Permission;
+        const scope = visibleOwnerIds(actor, permission);
+        if (!scope || (Array.isArray(scope) && !scope.length)) continue;
+
+        const ownerColumn = camelToSnake(def.ownerField);
+        const ownerExpression = def.visibility
+          ? `coalesce(parent.owner_id, target.${ownerColumn})`
+          : `target.${ownerColumn}`;
+        const params: unknown[] = [entity];
+        const where = ['cr.entity = $1'];
+        if (after) {
+          params.push(after.timestamp, after.id);
+          where.push(`(cr.created_at, cr.id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`);
+        }
+        if (Array.isArray(scope)) {
+          params.push(scope);
+          where.push(`${ownerExpression} = any($${params.length}::uuid[])`);
+        }
+        params.push(limit + 1);
+        const parentJoin = def.visibility
+          ? `left join ${def.visibility.parentTable} parent on parent.id = target.${def.visibility.parentColumn}`
+          : '';
+        const rows = (await c.query(
+          `select cr.id::text, cr.entity, cr.row_id::text, cr.field, cr.losing_value,
+                  cr.losing_actor_id::text, cr.losing_hlc,
+                  to_char(cr.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as timestamp,
+                  ${ownerExpression} as visible_owner
+             from conflict_records cr
+             join ${def.table} target on target.id = cr.row_id
+             ${parentJoin}
+            where ${where.join(' and ')}
+            order by cr.created_at desc, cr.id desc
+            limit $${params.length}`,
+          params,
+        )).rows;
+
+        for (const row of rows) {
+          if (!canOnRow(actor, permission, row.visible_owner)) continue;
+          let losingValue = row.losing_value;
+          if (actor.role === 'viewer') {
+            losingValue = maskViewerSensitiveFields(
+              { [row.field as string]: losingValue },
+              actor,
+              entity,
+            )[row.field as string];
+          }
+          candidates.push({
+            id: row.id as string,
+            entity: row.entity as string,
+            rowId: row.row_id as string,
+            field: row.field as string,
+            losingValue,
+            losingActorId: row.losing_actor_id as string | null,
+            losingHlc: row.losing_hlc as string,
+            timestamp: row.timestamp as string,
+            visibleOwner: row.visible_owner as string | null,
+          });
+        }
+      }
+
+      candidates.sort((a, b) =>
+        b.timestamp.localeCompare(a.timestamp) || b.id.localeCompare(a.id));
+      const hasMore = candidates.length > limit;
+      const page = candidates.slice(0, limit);
+      const items: ConflictRecord[] = page.map(({ visibleOwner: _visibleOwner, ...item }) => item);
+      const last = items[items.length - 1];
+      return {
+        items,
+        nextCursor: hasMore && last ? encodeConflictCursor(last.timestamp, last.id) : null,
+        hasMore,
+      };
+    });
+  }
 
   /**
    * A8 · Who decides whether a row may be seen.
@@ -136,8 +287,16 @@ export class SyncService {
     if (!protocolOk(req.protocol)) throw new UpgradeRequired(req.protocol);
     const afterCommit: Array<() => void> = [];
     const results = await this.db.tx(tenantId, async (c) => {
+      // A10: a revoked device is refused outright; changes made while its offline window had
+      // lapsed are refused one by one (they never reach applied_mutations, so a retry is refused too).
+      const lapsed = await this.devices.forPush(c, tenantId, actor.id, req.deviceId);
       const out: MutationResult[] = [];
-      for (const m of req.mutations.slice(0, 200)) out.push(await this.applyIsolated(c, tenantId, actor, m, afterCommit, requestId));
+      for (const m of req.mutations.slice(0, 200)) {
+        let wall = NaN;
+        try { wall = parseHlc(m.hlc).wall; } catch { /* applyMutation rejects it as invalid */ }
+        if (Number.isFinite(wall) && lapsed(wall)) { out.push({ id: m.id, status: 'rejected', reason: 'offline_expired' }); continue; }
+        out.push(await this.applyIsolated(c, tenantId, actor, m, afterCommit, requestId));
+      }
       return out;
     });
     afterCommit.forEach((f) => f());
@@ -204,8 +363,10 @@ export class SyncService {
     if (!parsed.success) return { id: m.id, status: 'rejected', reason: 'invalid' };
     patch = parsed.data as Record<string, unknown>;
 
+    let lostStage: string | null = null;
     if (m.entity === 'leads') {
       const settings = await this.settings.forClient(c, tenantId);
+      lostStage = settings.lostStage;
       // A14: store one spelling of a phone number, whatever the client typed.
       if ('phone' in patch) patch.phone = normalizePhone(patch.phone as string | null, settings.defaultRegion as never).value;
       // A16: stages are per-tenant data, so this is the only place that knows which are real.
@@ -217,6 +378,12 @@ export class SyncService {
     const res = def.resource;
     const ownerCol = camelToSnake(def.ownerField);
     const existing = (await c.query(`select * from ${def.table} where id = $1 for update`, [m.rowId])).rows[0];
+
+    // B9: a lead enters the lost stage with a reason, on every path (sync, REST, import).
+    if (lostStage && !patch.deletedAt
+      && missingLostReason(lostStage, existing && { stage: existing.stage, lostReason: existing.lost_reason }, patch)) {
+      return { id: m.id, status: 'rejected', reason: 'invalid' };
+    }
 
     if (existing) {
       const oldOwner = await this.visibilityOwner(c, m.entity, existing);
@@ -231,14 +398,37 @@ export class SyncService {
         }
       }
       const current = rowToSync(m.entity, existing);
+      const losingFields = findLosingFields(
+        current,
+        patch,
+        m.hlc,
+        m.baseClocks,
+        actor.id,
+        existing.field_actors ?? {},
+      );
+      for (const conflict of losingFields) {
+        await c.query(
+          `insert into conflict_records
+             (id, tenant_id, entity, row_id, field, losing_value, losing_actor_id, losing_hlc)
+           values ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+          [
+            uuidv7(), tenantId, m.entity, m.rowId, conflict.field,
+            JSON.stringify(conflict.value), conflict.actorId, conflict.hlc,
+          ],
+        );
+      }
       const next = applyPatchLww(current, patch, m.hlc);
       const changed = Object.keys(next._clocks).filter((f) => next._clocks[f] !== current._clocks[f]);
       if (changed.length) {
-        const sets = changed.map((f, i) => `${camelToSnake(f)} = $${i + 3}`);
+        const fieldActors: Record<string, string | null> = { ...(existing.field_actors ?? {}) };
+        changed.forEach((field) => { fieldActors[field] = actor.id; });
+        const sets = changed.map((f, i) => `${camelToSnake(f)} = $${i + 4}`);
         const vals = changed.map((f) => toCol(camelToSnake(f), next[f]));
         await c.query(
-          `update ${def.table} set ${sets.join(', ')}, field_clocks = $1, updated_at = now() where id = $2`,
-          [JSON.stringify(next._clocks), m.rowId, ...vals]);
+          `update ${def.table}
+              set ${sets.join(', ')}, field_clocks = $1, field_actors = $2, updated_at = now()
+            where id = $3`,
+          [JSON.stringify(next._clocks), JSON.stringify(fieldActors), m.rowId, ...vals]);
         const owner = def.visibility
           ? ((await this.visibilityOwner(c, m.entity, { ...existing, ...{ [def.visibility.parentColumn]: next[def.visibility.via] ?? existing[def.visibility.parentColumn] } })) ?? oldOwner)
           : ((next[def.ownerField] as string) ?? oldOwner);
@@ -279,8 +469,12 @@ export class SyncService {
     const serverFields = m.entity === 'messages' ? { direction: 'out', status: 'queued' } : {};
     const next = applyPatchLww({ id: m.rowId, _clocks: {} } as SyncRow, { ...patch, ...serverFields, [def.ownerField]: author }, m.hlc);
     const fields = Object.keys(next._clocks);
-    const cols = ['id', 'tenant_id', ...fields.map(camelToSnake), 'field_clocks'];
-    const vals = [m.rowId, tenantId, ...fields.map((f) => toCol(camelToSnake(f), next[f])), JSON.stringify(next._clocks)];
+    const fieldActors = Object.fromEntries(fields.map((field) => [field, actor.id]));
+    const cols = ['id', 'tenant_id', ...fields.map(camelToSnake), 'field_clocks', 'field_actors'];
+    const vals = [
+      m.rowId, tenantId, ...fields.map((f) => toCol(camelToSnake(f), next[f])),
+      JSON.stringify(next._clocks), JSON.stringify(fieldActors),
+    ];
     await c.query(`insert into ${def.table}(${cols.join(',')}) values(${vals.map((_, i) => `$${i + 1}`).join(',')})`, vals);
     await logChange(c, tenantId, m.entity, m.rowId, null, owner);
     if (m.entity === 'leads') {
@@ -322,15 +516,15 @@ export class SyncService {
     }
     return this.db.tx(tenantId, async (c) => {
       // A9: a remote wipe outranks everything else this device was about to receive.
-      const me = (await c.query(`select wipe_requested_at from users where id = $1`, [actor.id])).rows[0];
+      const me = (await c.query(`select wipe_requested_at, status from users where id = $1`, [actor.id])).rows[0];
 
     if (me?.wipe_requested_at) {
-        // Clear it as it goes out. Only an active user reaches pull.
-        // Leaving it set would wipe them on every pull.
-        await c.query(
-        `update users set wipe_requested_at = null where id = $1`,
-        [actor.id],
-        );
+        // For an active user (a role change, A6 + A11) clear it as it goes out: leaving it set
+        // would wipe them on every pull. For a deactivated one (A9) keep it: each of their
+        // devices must get the order, not just the first to ask, and they can reach nothing else.
+        if (me.status === 'active') {
+          await c.query(`update users set wipe_requested_at = null where id = $1`, [actor.id]);
+        }
 
       return {
         changes: [],

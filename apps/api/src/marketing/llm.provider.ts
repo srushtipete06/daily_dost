@@ -4,12 +4,13 @@ export interface LlmResult { text: string; tokensIn: number; tokensOut: number; 
 
 /** Swap implementations via AI_PROVIDER. The rest of the app only knows this interface. */
 export interface LlmProvider {
-  complete(opts: { system: string; user: string; maxTokens?: number; temperature?: number }): Promise<LlmResult>;
+  /** `model` comes from the gateway (C23: small vs large); providers fall back to AI_MODEL. */
+  complete(opts: { system: string; user: string; maxTokens?: number; temperature?: number; model?: string }): Promise<LlmResult>;
 }
 
 export class AnthropicProvider implements LlmProvider {
-  async complete({ system, user, maxTokens = 800, temperature = 0.7 }: Parameters<LlmProvider['complete']>[0]): Promise<LlmResult> {
-    const model = process.env.AI_MODEL ?? 'claude-sonnet-5-5';
+  async complete({ system, user, maxTokens = 800, temperature = 0.7, model: wanted }: Parameters<LlmProvider['complete']>[0]): Promise<LlmResult> {
+    const model = wanted ?? process.env.AI_MODEL ?? 'claude-sonnet-5-5';
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {

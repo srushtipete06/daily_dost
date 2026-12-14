@@ -626,3 +626,158 @@ green on both jobs for #4 and #5.
 - **The index on `audit_log` is built `concurrently`**, which needed `migrate.ts` to honour
   `-- migrate:no-transaction` on a file's first line. Such a migration must be safe to re-run: a
   failed concurrent build leaves an invalid index, and the statement uses `if not exists`.
+
+## S3 (part) — A9 on `Dev2/a9-c2-a10-auth-and-devices`
+
+| Task | Owner | What landed |
+|---|---|---|
+| **A9** | Dev 2 | `POST /v1/admin/users` without a password creates an **invited** user and mails a link; `/{id}/invite` resends (only the newest link works); `/{id}/deactivate` (`{ wipe }`) and `/{id}/reactivate`. Public `POST /v1/auth/invite/accept` (sets the password and signs in), `/password/forgot` (always 202, same body, mail sent in the background, 5/min) and `/password/reset` (ends every session). Tokens are `<tenantId>.<id>.<secret>`, SHA-256 only, constant-time compare, single use, 7 days / 1 hour, in `user_tokens`. `common/mailer.ts`: a `log` transport (with `MAILER_OUTBOX_DIR`, the e2e suite reads links from it) and an `http` transport behind `MAILER_*`; production refuses `log`. Migration `0006` lets `password_hash` be null. You cannot deactivate yourself or the last active owner. The list shows `active` / `invited` / `deactivated`, last sign-in and any pending wipe. |
+
+**What the wipe needed that the handover did not say**
+
+The pull already answered `wipe: true`, but a deactivated user never reached it: the guard refused them first,
+and once their access token expired the refresh answered "reuse detected" (deactivation had revoked it) and
+said nothing about wiping. Now the guard lets a deactivated user with a pending wipe reach `GET /v1/sync/pull`
+and **only** that route, with no team scope, and both the guard's 401 and the refresh 401 carry
+`{ error: 'user_disabled', wipe }` — so a phone that was offline for a week still wipes when it comes back.
+The web client signs out and deletes its database on either signal.
+
+**Verified** — CI on the branch: typecheck, 28 unit tests (4 new for the mailer, 1 for the env rules), build, and
+`npm run test:e2e` → **ALL PASSED (170 checks)**, 38 of them new, plus the 18 RLS checks. The contract gains 5
+operations and an `AdminUser` schema, and the role column's enum is corrected to the real role names.
+
+**Not done**
+
+- **No screens yet.** The web app has no invite-accept or reset page at `/#/invite` and `/#/reset` (the links
+  point there), and no admin users screen (B18). Until then the flow is exercised through the API.
+- **A deactivated user's leads keep their owner.** Reassigning them is a separate admin action.
+- **The HTTP mail transport has not met a real provider** — it needs a relay URL and token from ops.
+
+## S3 (part) — C2 on `Dev2/a9-c2-a10-auth-and-devices`
+
+| Task | Owner | What landed |
+|---|---|---|
+| **C2** | Dev 2 | `apps/mobile/src/app/session.ts`: `getToken()` ported from the web — refresh 60 s before expiry, one refresh in flight, the rotated refresh token written to SecureStore **before** the new access token is used, session ended on 401. The access token is held in memory only. `offlineSessionDays` from the login response becomes `offlineUntil`; past it the app shows "Connect to continue" until a refresh succeeds. App lock (`app/lock.ts`, `features/auth/LockScreen.tsx`): `expo-local-authentication` with the phone's passcode as fallback, or an app PIN chosen right after sign-in on a phone with no screen lock; state in SecureStore so a force-quit comes back locked; background re-lock delay on the You tab (immediately / 1 / 5 / 15 min, default 1). Five wrong PINs sign out and clear the data. A9's wipe, from the pull or a refresh 401, signs out and deletes the SQLite file. |
+
+**Also fixed** — the You tab said signing out clears the phone's copy; it did not. Sign-out now deletes the database.
+A session the server merely refused (after a password reset, say) keeps it, so unsynced work survives.
+
+**Verified** — CI's mobile job typechecks the app against the shared packages and resolves the Expo config with
+the new plugin. **Not run on a device or emulator**: the lock, biometrics and the SQLite delete need a real
+phone, which this work did not have.
+
+**Not done**
+
+- **`apps/mobile/package-lock.json` does not list `expo-local-authentication`.** It could not be regenerated
+  without registry access; CI's `npm ci || npm install` fallback covers it. Run `npm run mobile:install` and
+  commit the lockfile.
+- **C3 (SQLCipher)** is still open: the database is deleted on wipe but not encrypted at rest.
+- **The app PIN is kept in SecureStore as typed**, not hashed: the Keystore/Keychain encrypts it, and hashing a
+  4–8 digit PIN adds little. Revisit if it ever leaves SecureStore.
+
+## S3 (part) — A10 on `Dev2/a9-c2-a10-auth-and-devices`
+
+| Task | Owner | What landed |
+|---|---|---|
+| **A10** | Dev 2 | Migration `0007`: `devices`, one row per user + device, under RLS. Login, refresh and invite accept register the device and restart its offline window; when two online sign-ins are further apart than `offlineSessionDays`, the time past the window is kept as the device's lapse. A push refuses each change whose HLC wall time falls in that lapse (`rejected` / `offline_expired`, a new reason in `@simplecrm/shared`). `GET /v1/devices` (own; `?userId=` or `?all=1` with `user:manage`) and `POST /v1/devices/{id}/revoke` (own, or anyone's with `user:manage`): the device's refresh tokens are revoked and its next refresh and push answer 401 `device_revoked`, while the user's other devices keep their sessions. A password sign-in admits a revoked device again. |
+
+**Verified** — CI: 5 new unit tests for the window rules (`devices.logic.ts`), and the black-box suite at
+**ALL PASSED (192 checks)**, 22 new. The lapse is proven end to end: the suite moves a device's last online
+sign-in back 20 days through the app's own RLS-bound role, refreshes, and pushes three changes — made inside
+the window, after it lapsed, and after signing in again — and only the middle one is refused. The RLS suite
+now also covers `user_tokens` and `devices`.
+
+**Not done**
+
+- **No screens.** There is no device list on the web or mobile yet; it belongs with the admin screens (B18)
+  and the You tab.
+- **A revoked device's access token still works for up to 15 minutes** for reads: the access token does not
+  name its device. Pushes are refused at once.
+- **Clients do not yet explain `offline_expired`**: the change is dropped from the outbox like any rejection.
+  B3 adds the countdown and the explanation.
+
+## S3 (part) — B3 on `Dev2/b3-web-session-hardening` (on top of A9 + C2 + A10)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B3** | Dev 2 | **Offline countdown:** in the last 3 days of the offline window, while the app can't reach the server, a banner says how long is left. **Expired window:** the web app used to drop the session on reload, landing the person on a blank sign-in with their unsynced work out of sight. Now it keeps the session; the sync engine refuses new writes (`canWrite` → `WriteBlocked`, in `@simplecrm/sync`, so mobile can use it too), and a banner explains why, how many changes are kept, and that reaching the server clears it — a refresh is an online sign-in (A10). **Forced re-auth:** when the server ends the session (401 on refresh), the app returns to sign-in with a note, and the person's local database is kept, so their changes go up after they sign in again. **Rejections** are now explained in words, including A10's `offline_expired`. |
+
+**Token storage review (web)**
+
+| What | Where | Why |
+|---|---|---|
+| Access token (15 min) | memory only | It authorises every request. Not in localStorage, so it is not readable by anything that reads storage, and a reload just refreshes. **Changed in B3**: it used to be stored. |
+| Refresh token (30 days) | localStorage | It has to survive a reload and a week offline. Single-use with reuse detection (a stolen copy, once used, ends the family), revocable per device (A10), ended by deactivation and password reset (A9). |
+| Device id | localStorage | Not a secret; names the device to the registry. |
+
+The remaining risk is script injection (XSS): a script running in the page can read localStorage. The fix is
+to move the refresh token to an `HttpOnly; Secure; SameSite=Strict` cookie scoped to `/v1/auth/refresh`, which
+needs the web app and the API on the same site plus a CSRF check — a deployment decision, so it is left as a
+follow-up rather than done here. Until then the defence is a strict Content-Security-Policy (no inline scripts),
+which A25 (security pass) should add.
+
+**Verified** — a new unit test proves a refused write changes nothing and queues nothing, and that writes
+resume when allowed; web and mobile typecheck in CI. **Not clicked through in a browser.**
+
+## S3 (part) — B5 on `Dev2/b5-lead-list` (from main; independent of the auth PRs)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B5** | Dev 2 | The lead list gets search (the shell's box now also matches phone, email and tags), filters by stage, temperature, source, tags (a lead must carry all chosen), owner and a date range on *added* or *changed*, six sorts (stage follows the tenant's pipeline order, not the alphabet), and saved views per person. The query lives in the URL, so a reload, a bookmark or a shared link shows the same list; a bare Leads URL restores the last query used. Rows are virtualised (`ui/VirtualList.tsx`, fixed row height, overscan): only the rows in view are in the DOM. Everything runs on the device's own copy, so it works offline. The rules are plain data and pure functions in `@simplecrm/shared` (`lead-query.ts`) so the mobile list (C4) can use the same ones. |
+
+**Dates without columns** — client rows carry no `created_at` / `updated_at`; the field clocks do. The earliest
+clock is when the row was first written, the latest when it last changed (`rowTimes`).
+
+**Verified** — 10 unit tests on the query (filters, search, both date fields, all sorts, URL round-trip,
+malformed URLs, and 50,000 leads filtered and sorted inside the test's budget); web typecheck and build in CI.
+**Not measured in a browser**: "60 fps at 50 k" is B28's to measure and record. Owner names appear only for
+people who can manage users (it is the only user list the API offers); everyone else filters by "Me" or "Anyone".
+
+## S3 (part) — B9 and B28 on `Dev2/b9-b28-won-lost-and-speed` (on top of B5)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B9** | Dev 2 | A lead enters the workspace's lost stage only with a reason. The rule is `missingLostReason` in `@simplecrm/shared` (`won-lost.ts`), and `applyMutation` refuses a change that breaks it, so sync, REST and import all obey it — the acceptance test's "on any client path". It is judged only when a change moves a lead into the lost stage or touches its reason, so leads lost before the rule stay editable. Web: `LostReasonDialog` on the board and in the drawer (six common reasons, one tap; anything else typed); before this, both screens sent `"Not specified"`. Mobile: the same reasons inline in the lead sheet. The drawer shows a lost lead's reason. |
+| **B28** | Dev 2 | CI now enforces a **bundle budget** (`scripts/check-bundle.mjs`) and a **50,000-lead query budget** (`scripts/bench-leads.mjs`). Dexie gets a version 2 with an `[entity+parent]` index (parent = `leadId`, back-filled on upgrade): the lead drawer's notes and messages are one index lookup instead of reading every note on the device. |
+
+**Measured in CI (B28), recorded here**
+
+| What | Measured | Budget |
+|---|---|---|
+| Entry chunk (gzip) | 108.8 kB | 130 kB |
+| Largest screen chunk (lead list, gzip) | 3.9 kB | 25 kB |
+| All JavaScript (gzip) | 115.8 kB | 200 kB |
+| CSS (gzip) | 2.9 kB | 10 kB |
+| 50k leads, no filter, newest first | 52.4 ms | 100 ms |
+| 50k leads, search "company 4" | 13.4 ms | 100 ms |
+| 50k leads, stage + temp + source, by value | 1.1 ms | 100 ms |
+| 50k leads, tag + owner + date range | 3.5 ms | 100 ms |
+| 50k leads, sort by stage | 12.8 ms | 100 ms |
+
+Medians of 7 runs on a GitHub Actions runner. Rendering is bounded by B5's virtualised list: the DOM holds the
+rows in view, about 20, at any count. **Not measured: frame rate while scrolling in a real browser** — that
+needs Playwright (A27); the budget scripts are where it would plug in.
+
+**Verified** — 4 unit tests for the lost rule, 9 black-box checks (create straight into Lost, blank reason,
+wiping a reason, editing an old lost lead, reopening), web and mobile typecheck: CI **ALL PASSED (173 checks)**.
+
+## S3 (part) — B7, B8 and B10 on `Dev2/b7-b8-b10-board-lead360-import` (on top of B9 + B28)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B7** | Dev 2 | Pipeline cards drag between the workspace's own stage columns (HTML5 drag-and-drop; the per-card select stays as the keyboard path). A move is a local write, so it is instant and holds offline until the next sync. Both paths go through `planStageMove` (shared): real stages only, only with `lead:update`, and the lost stage asks for B9's reason. |
+| **B8** | Dev 2 | The lead drawer is rebuilt as Lead 360: stage and temperature, one-tap actions (call, WhatsApp, email, log a call, add note, add task, mark won, mark lost), an editable next action that can become a task, score, WhatsApp reply, details, and one timeline of notes, calls, WhatsApp, stage changes and tasks. `buildTimeline` (shared) orders it by **event time** — a row's first write, a message's `createdAt`, a stage change's `at`, the clock of a task's `done` — never by when it reached the device; it reads through B28's index. |
+| **B10** | Dev 2 | An import wizard over A15's endpoint: choose a CSV (5 MB checked before upload), map columns with a first guess from real-world headers (`guessImportMapping`), see the dry-run report row by row, then import. **Export** downloads the scoped, audited CSV. The API's import field list now comes from shared, so the wizard and the server cannot drift. |
+
+**Verified** — 10 unit tests (timeline ordering against sync order, ties, deletes; every move rule; header guessing;
+CSV preview with quotes, CRLF and a BOM). CI: **ALL PASSED (173 checks)**; bundle entry 112.0 kB of 130.
+
+**Not done**
+
+- **XLSX.** There is no spreadsheet parser in the web bundle and none could be added here; the wizard asks for
+  "Save As → CSV". Adding SheetJS would cost about 100 kB gzip — over B28's budget unless loaded only by the wizard.
+- **The 5,000-row acceptance file** has not been run through the wizard in a browser; the server side of that path
+  is A15's and is covered by its own checks.
+- **Import's `valueMinor` column is taken as minor units** (A15 behaviour), so the wizard labels it "in paise /
+  cents". A "rupees" option belongs in A15.
+- **Not clicked through in a browser.**

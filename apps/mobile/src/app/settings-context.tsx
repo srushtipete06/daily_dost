@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { DEFAULT_TENANT_SETTINGS, openStages, type TenantSettings } from '@simplecrm/shared';
-import { BASE, type Sess } from './session';
+import { BASE, getToken, type Sess } from './session';
 
 /**
  * A16 (mobile) · The workspace's stages and currency, fetched once per launch and cached in
@@ -15,13 +15,13 @@ export function SettingsProvider({ sess, children }: { sess: Sess; children: Rea
     let live = true;
     (async () => {
       try {
-        const r = await fetch(`${BASE}/v1/tenant/settings`, { headers: { authorization: `Bearer ${sess.accessToken}` } });
+        const r = await fetch(`${BASE}/v1/tenant/settings`, { headers: { authorization: `Bearer ${await getToken()}` } });
         if (!r.ok || !live) return;
         setSettings({ ...DEFAULT_TENANT_SETTINGS, ...((await r.json()) as TenantSettings) });
       } catch { /* offline: the defaults stand */ }
     })();
     return () => { live = false; };
-  }, [sess.accessToken]);
+  }, [sess.user.id]);
   return <Ctx.Provider value={settings}>{children}</Ctx.Provider>;
 }
 

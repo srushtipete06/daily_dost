@@ -1,8 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import { SYNC_PROTOCOL, uuidv7, type Mutation } from '@simplecrm/shared';
-import { pullQuerySchema } from './sync.controller';
-import { SyncService } from './sync.service';
+import { conflictsQuerySchema, pullQuerySchema } from './sync.controller';
+import { findLosingFields, SyncService } from './sync.service';
 import { serverClock } from './row-store';
 
 const actor = { id: '11111111-1111-1111-1111-111111111111', role: 'owner' as const, teamIds: [] };
@@ -12,7 +12,7 @@ function makeService(query: ReturnType<typeof vi.fn>) {
     tx: vi.fn(async (_tenantId: string, fn: (c: { query: typeof query }) => Promise<unknown>) =>
       fn({ query })),
   };
-  return new SyncService(db as never, {} as never, {} as never, { error: vi.fn() } as never);
+  return new SyncService(db as never, {} as never, {} as never, {} as never, { error: vi.fn() } as never);
 }
 
 describe('A20 · sync pull pagination', () => {
@@ -40,6 +40,7 @@ describe('A20 · sync pull pagination', () => {
         db as never,
         { enqueue } as never,
         {} as never,
+        {} as never,
         { error: vi.fn() } as never,
       );
       const mutation: Mutation = {
@@ -58,6 +59,140 @@ describe('A20 · sync pull pagination', () => {
       }, requestId);
 
       expect(enqueue).toHaveBeenCalledWith('tenant', messageId, requestId);
+    });
+  });
+
+  describe('A21 · conflict detection and feed', () => {
+    const currentClock = '0000000000010-0000-device-a';
+
+    it('records the stored value and its author when the incoming value wins', () => {
+      expect(findLosingFields(
+        { id: 'row', _clocks: { name: currentClock }, name: 'stored' },
+        { name: 'incoming' },
+        '0000000000020-0000-device-b',
+        { name: null },
+        'incoming-actor',
+        { name: 'stored-actor' },
+      )).toEqual([{
+        field: 'name',
+        value: 'stored',
+        actorId: 'stored-actor',
+        hlc: currentClock,
+      }]);
+    });
+
+    it('records the incoming value and actor when the incoming value loses', () => {
+      expect(findLosingFields(
+        { id: 'row', _clocks: { name: currentClock }, name: 'stored' },
+        { name: 'incoming' },
+        '0000000000005-0000-device-b',
+        { name: null },
+        'incoming-actor',
+        { name: 'stored-actor' },
+      )).toEqual([{
+        field: 'name',
+        value: 'incoming',
+        actorId: 'incoming-actor',
+        hlc: '0000000000005-0000-device-b',
+      }]);
+    });
+
+    it('does not classify a latest-base edit, an unchanged value, or a mutation without base clocks as a conflict', () => {
+      const current = { id: 'row', _clocks: { name: currentClock }, name: 'same' };
+      expect(findLosingFields(current, { name: 'new' }, '0000000000020-0000-device-b',
+        { name: currentClock }, 'actor')).toEqual([]);
+      expect(findLosingFields(current, { name: 'new' }, '0000000000020-0000-device-b',
+        { name: '0000000000030-0000-device-b' }, 'actor')).toEqual([]);
+      expect(findLosingFields(current, { name: 'same' }, '0000000000020-0000-device-b',
+        { name: null }, 'actor')).toEqual([]);
+      expect(findLosingFields(current, { name: 'new' }, '0000000000020-0000-device-b',
+        undefined, 'actor')).toEqual([]);
+    });
+
+    it('validates optional base clocks and conflict pagination parameters', () => {
+      expect(conflictsQuerySchema.parse({}).limit).toBe(50);
+      expect(() => conflictsQuerySchema.parse({ limit: '201' })).toThrow();
+      expect(() => conflictsQuerySchema.parse({ limit: '1.5' })).toThrow();
+      expect(() => conflictsQuerySchema.parse({ cursor: 'bad!' })).not.toThrow();
+    });
+
+    it('paginates visible conflicts and masks viewer email values', async () => {
+      const timestamp = '2026-12-11T12:00:00.123456Z';
+      const rows = [
+        {
+          id: '22222222-2222-4222-8222-222222222222', entity: 'leads',
+          row_id: '33333333-3333-4333-8333-333333333333', field: 'email',
+          losing_value: 'older@example.test', losing_actor_id: null,
+          losing_hlc: currentClock, timestamp, visible_owner: 'owner-id',
+        },
+        {
+          id: '11111111-1111-4111-8111-111111111111', entity: 'leads',
+          row_id: '33333333-3333-4333-8333-333333333333', field: 'email',
+          losing_value: 'newer@example.test', losing_actor_id: 'actor-id',
+          losing_hlc: currentClock, timestamp: '2026-12-10T12:00:00.123456Z', visible_owner: 'owner-id',
+        },
+      ];
+      const query = vi.fn(async (_sql: string, params: unknown[]) => ({
+        rows: params[0] === 'leads' ? rows : [],
+      }));
+      const service = makeService(query);
+
+      const page = await service.listConflicts('tenant', {
+        id: 'viewer-id', role: 'viewer', teamIds: [],
+      }, 1);
+      expect(page.items).toHaveLength(1);
+      expect(page.items[0].losingValue).toBe('[email]');
+      expect(page.hasMore).toBe(true);
+      expect(page.nextCursor).toBeTruthy();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls[0][1]).toContain(2);
+    });
+
+    it('continues the feed after the last returned timestamp and ID', async () => {
+      const makeRow = (id: string, timestamp: string) => ({
+        id, entity: 'leads', row_id: '33333333-3333-4333-8333-333333333333',
+        field: 'name', losing_value: id, losing_actor_id: null,
+        losing_hlc: currentClock, timestamp, visible_owner: 'owner-id',
+      });
+      const query = vi.fn()
+        .mockResolvedValueOnce({ rows: [
+          makeRow('22222222-2222-4222-8222-222222222222', '2026-12-11T12:00:00.123456Z'),
+          makeRow('11111111-1111-4111-8111-111111111111', '2026-12-10T12:00:00.123456Z'),
+        ] })
+        .mockResolvedValueOnce({ rows: [
+          makeRow('11111111-1111-4111-8111-111111111111', '2026-12-10T12:00:00.123456Z'),
+        ] });
+      const service = makeService(query);
+      const viewer = { id: 'viewer-id', role: 'viewer' as const, teamIds: [] };
+      const first = await service.listConflicts('tenant', viewer, 1);
+      const second = await service.listConflicts('tenant', viewer, 1, first.nextCursor!);
+
+      expect(first.items[0].id).toBe('22222222-2222-4222-8222-222222222222');
+      expect(second.items[0].id).toBe('11111111-1111-4111-8111-111111111111');
+      expect(query.mock.calls[1][1]).toEqual([
+        'leads',
+        '2026-12-11T12:00:00.123456Z',
+        '22222222-2222-4222-8222-222222222222',
+        2,
+      ]);
+    });
+
+    it('filters conflicts to the actor current row scope and rejects malformed cursors', async () => {
+      const query = vi.fn(async () => ({
+        rows: [{
+          id: '22222222-2222-4222-8222-222222222222', entity: 'leads',
+          row_id: '33333333-3333-4333-8333-333333333333', field: 'name',
+          losing_value: 'hidden', losing_actor_id: null, losing_hlc: currentClock,
+          timestamp: '2026-12-11T12:00:00.123456Z', visible_owner: 'another-owner',
+        }],
+      }));
+      const service = makeService(query);
+      const page = await service.listConflicts('tenant', {
+        id: 'exec-id', role: 'sales_exec', teamIds: ['exec-id'],
+      }, 10);
+      expect(page.items).toEqual([]);
+      expect(query.mock.calls[0][1]).toContainEqual(['exec-id']);
+      await expect(service.listConflicts('tenant', actor, 10, 'bad!')).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 

@@ -28,6 +28,8 @@ export interface Mutation {
   op: 'upsert' | 'delete';
   patch?: Record<string, unknown>;
   hlc: string;
+  /** Field clocks observed by the client when it created this mutation. */
+  baseClocks?: Record<string, string | null>;
 }
 
 export interface PushRequest {
@@ -40,11 +42,29 @@ export type MutationStatus = 'applied' | 'duplicate' | 'rejected';
 export interface MutationResult {
   id: string;
   status: MutationStatus;
-  reason?: 'forbidden' | 'invalid' | 'clock' | 'unknown_entity' | 'scope';
+  /** A10: `offline_expired` = made while the device's offline window had lapsed (FR-AUTH-03). */
+  reason?: 'forbidden' | 'invalid' | 'clock' | 'unknown_entity' | 'scope' | 'offline_expired';
 }
 export interface PushResponse {
   results: MutationResult[];
   serverTime: string;
+}
+
+export interface ConflictRecord {
+  id: string;
+  entity: string;
+  rowId: string;
+  field: string;
+  losingValue: unknown;
+  losingActorId: string | null;
+  losingHlc: string;
+  timestamp: string;
+}
+
+export interface ConflictPage {
+  items: ConflictRecord[];
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 export interface PulledChange {

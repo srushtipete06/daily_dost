@@ -9,6 +9,23 @@ export class MemoryAdapter implements StorageAdapter {
   private k = (e: string, id: string) => `${e}:${id}`;
   async getRow(e: string, id: string) { return this.rows.get(this.k(e, id)); }
   async putRow(e: string, row: SyncRow) { this.rows.set(this.k(e, row.id), row); }
+  async putRows(e: string, rows: SyncRow[]) {
+    for (const row of rows) this.rows.set(this.k(e, row.id), row);
+  }
+  async applyPageChanges(
+    upserts: { entity: string; row: SyncRow }[],
+    deletions: { entity: string; id: string }[],
+  ) {
+    const nextRows = new Map(this.rows);
+    for (const { entity, id } of deletions) nextRows.delete(this.k(entity, id));
+    for (const { entity, row } of upserts) nextRows.set(this.k(entity, row.id), row);
+    this.rows = nextRows;
+  }
+  async clearLocalData() {
+    this.rows.clear();
+    this.outbox = [];
+    this.meta.clear();
+  }
   async deleteRow(e: string, id: string) { this.rows.delete(this.k(e, id)); }
   async listRows(e: string) { return [...this.rows].filter(([k]) => k.startsWith(e + ':')).map(([, v]) => v); }
   async outboxAdd(m: Mutation) { this.outbox.push(m); }

@@ -29,8 +29,15 @@ export async function logChange(c: PoolClient, tenantId: string, entity: string,
     [tenantId, entity, rowId, before, after]);
 }
 
-/** Server-originated update (webhooks, workers). Stamps field clocks so clients accept it, and logs the change. */
-export async function serverUpdate(c: PoolClient, tenantId: string, entity: string, rowId: string, patch: Record<string, unknown>) {
+/** Server-authored update. Records the initiating user when available, stamps clocks, and logs the change. */
+export async function serverUpdate(
+  c: PoolClient,
+  tenantId: string,
+  entity: string,
+  rowId: string,
+  patch: Record<string, unknown>,
+  actorId?: string | null,
+) {
   const def = SYNC_ENTITIES[entity];
   const row = (await c.query(`select * from ${def.table} where id = $1 for update`, [rowId])).rows[0];
   if (!row) return;
@@ -38,19 +45,44 @@ export async function serverUpdate(c: PoolClient, tenantId: string, entity: stri
   const next = applyPatchLww(current, patch, serverClock.next());
   const changed = Object.keys(next._clocks).filter((f) => next._clocks[f] !== current._clocks[f]);
   if (!changed.length) return;
-  const sets = changed.map((f, i) => `${camelToSnake(f)} = $${i + 3}`);
-  await c.query(`update ${def.table} set ${sets.join(', ')}, field_clocks = $1, updated_at = now() where id = $2`,
-    [JSON.stringify(next._clocks), rowId, ...changed.map((f) => toCol(camelToSnake(f), next[f]))]);
+  const tracksActors = def.writable.length > 0;
+  const fieldActors: Record<string, string | null> = { ...(row.field_actors ?? {}) };
+  if (tracksActors) changed.forEach((field) => { fieldActors[field] = actorId ?? null; });
+  const idParam = tracksActors ? 3 : 2;
+  const firstValueParam = idParam + 1;
+  const sets = changed.map((f, i) => `${camelToSnake(f)} = $${i + firstValueParam}`);
+  const actorSet = tracksActors ? ', field_actors = $2' : '';
+  const params = [
+    JSON.stringify(next._clocks),
+    ...(tracksActors ? [JSON.stringify(fieldActors)] : []),
+    rowId,
+    ...changed.map((f) => toCol(camelToSnake(f), next[f])),
+  ];
+  await c.query(
+    `update ${def.table} set ${sets.join(', ')}, field_clocks = $1${actorSet}, updated_at = now() where id = $${idParam}`,
+    params,
+  );
   const owner = row[camelToSnake(def.ownerField)] as string;
   await logChange(c, tenantId, entity, rowId, owner, (next[def.ownerField] as string) ?? owner);
 }
 
-export async function serverInsert(c: PoolClient, tenantId: string, entity: string, id: string, fields: Record<string, unknown>) {
+export async function serverInsert(
+  c: PoolClient,
+  tenantId: string,
+  entity: string,
+  id: string,
+  fields: Record<string, unknown>,
+  actorId?: string | null,
+) {
   const def = SYNC_ENTITIES[entity];
   const next = applyPatchLww({ id, _clocks: {} } as SyncRow, fields, serverClock.next());
   const names = Object.keys(next._clocks);
   const cols = ['id', 'tenant_id', ...names.map(camelToSnake), 'field_clocks'];
   const vals = [id, tenantId, ...names.map((f) => toCol(camelToSnake(f), next[f])), JSON.stringify(next._clocks)];
+  if (def.writable.length) {
+    cols.push('field_actors');
+    vals.push(JSON.stringify(Object.fromEntries(names.map((field) => [field, actorId ?? null]))));
+  }
   await c.query(`insert into ${def.table}(${cols.join(',')}) values(${vals.map((_, i) => `$${i + 1}`).join(',')})`, vals);
   await logChange(c, tenantId, entity, id, null, fields[def.ownerField] as string);
 }
