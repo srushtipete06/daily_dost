@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { FlatList, Linking, Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { can, leadScore, type SyncRow } from '@simplecrm/shared';
+import { can, leadScore, LOST_REASONS, type SyncRow } from '@simplecrm/shared';
 import { useSession } from '../../app/session-context';
 import { useStages } from '../../app/settings-context';
 import type { ScreenProps } from '../../app/routes';
@@ -22,7 +22,7 @@ const field = {
 export function LeadsScreen({ sync, openLead, openLeadId }: ScreenProps) {
   const sess = useSession();
   const role = sess.user.role;
-  const { stages } = useStages();
+  const { stages, lostStage } = useStages();
   const [q, setQ] = useState('');
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -71,8 +71,9 @@ export function LeadsScreen({ sync, openLead, openLeadId }: ScreenProps) {
         {open && (editing
           ? <LeadForm lead={open} ownerId={open.ownerId ?? sess.user.id} onCancel={() => setEditing(false)}
               onSave={async (patch) => { await sync.mutate('leads', open.id, patch); setEditing(false); }} />
-          : <LeadSheet lead={open} stages={stages} canEdit={can(role, 'lead:update')} onEdit={() => setEditing(true)}
-              onStage={(stage) => void sync.mutate('leads', open.id, { stage })} onClose={() => openLead(null)} />)}
+          : <LeadSheet lead={open} stages={stages} lostStage={lostStage} canEdit={can(role, 'lead:update')} onEdit={() => setEditing(true)}
+              onStage={(stage, lostReason) => void sync.mutate('leads', open.id, lostReason ? { stage, lostReason } : { stage })}
+              onClose={() => openLead(null)} />)}
       </Modal>
     </View>
   );
@@ -85,9 +86,9 @@ function Row({ label, value }: { label: string; value?: string | null }) {
     </View>) : null;
 }
 
-function LeadSheet({ lead, stages, canEdit, onStage, onEdit, onClose }: {
-  lead: LeadRow; stages: readonly string[]; canEdit: boolean;
-  onStage: (stage: string) => void; onEdit: () => void; onClose: () => void;
+function LeadSheet({ lead, stages, lostStage, canEdit, onStage, onEdit, onClose }: {
+  lead: LeadRow; stages: readonly string[]; lostStage: string; canEdit: boolean;
+  onStage: (stage: string, lostReason?: string) => void; onEdit: () => void; onClose: () => void;
 }) {
   const digits = (lead.phone ?? '').replace(/\D/g, '');
   const action = (label: string, onPress: () => void, primary = false) => (
@@ -97,6 +98,8 @@ function LeadSheet({ lead, stages, canEdit, onStage, onEdit, onClose }: {
       <Text style={{ color: primary ? t.onBrand : t.ink, fontWeight: '700' }}>{label}</Text>
     </Pressable>);
   const score = leadScore(lead);
+  // B9: the lost stage asks why first, as on the web; the server refuses it without a reason.
+  const [askWhy, setAskWhy] = useState(false);
   return (
     <ScrollView contentContainerStyle={{ padding: t.s[4], backgroundColor: t.bg, flexGrow: 1 }}>
       <Pressable accessibilityRole="button" accessibilityLabel="Close" onPress={onClose} style={{ minHeight: 44, justifyContent: 'center' }}>
@@ -133,7 +136,7 @@ function LeadSheet({ lead, stages, canEdit, onStage, onEdit, onClose }: {
           const on = s === lead.stage;
           return (
             <Pressable key={s} disabled={!canEdit} accessibilityRole="button" accessibilityState={{ selected: on }}
-              onPress={() => onStage(s)}
+              onPress={() => (s === lostStage && lead.stage !== lostStage ? setAskWhy(true) : onStage(s))}
               style={{
                 paddingVertical: t.s[3], paddingHorizontal: t.s[4], borderRadius: t.r.pill, minHeight: 44, justifyContent: 'center',
                 backgroundColor: on ? t.brand : t.surface, borderWidth: 1, borderColor: on ? t.brand : t.line,
@@ -142,6 +145,20 @@ function LeadSheet({ lead, stages, canEdit, onStage, onEdit, onClose }: {
             </Pressable>);
         })}
       </View>
+      {askWhy && (
+        <View style={{ ...card, marginTop: t.s[3] }} accessibilityRole="radiogroup" accessibilityLabel="Why was this lead lost?">
+          <Text style={{ fontWeight: '700', color: t.ink, marginBottom: t.s[2] }}>Why was it lost?</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: t.s[2] }}>
+            {LOST_REASONS.map((r) => (
+              <Pressable key={r} accessibilityRole="button" onPress={() => { setAskWhy(false); onStage(lostStage, r); }}
+                style={{ paddingVertical: t.s[2], paddingHorizontal: t.s[3], borderRadius: t.r.pill, minHeight: 44, justifyContent: 'center', borderWidth: 1, borderColor: t.line, backgroundColor: t.surface }}>
+                <Text style={{ color: t.ink }}>{r}</Text>
+              </Pressable>))}
+          </View>
+          <Pressable accessibilityRole="button" onPress={() => setAskWhy(false)} style={{ minHeight: 44, justifyContent: 'center' }}>
+            <Text style={{ color: t.muted }}>Keep it open</Text>
+          </Pressable>
+        </View>)}
       {!canEdit && <Text style={{ color: t.muted, fontSize: t.text.xs, marginTop: t.s[2] }}>You can see this lead but not change it.</Text>}
 
       {lead.note ? <View style={{ ...card, marginTop: t.s[4] }}><Text style={{ color: t.ink }}>{lead.note}</Text></View> : null}

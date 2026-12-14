@@ -25,6 +25,8 @@
     "mobile:typecheck": "npm --prefix apps/mobile run typecheck",
     "test:e2e": "node apps/api/test/e2e-smoke.mjs && node apps/api/test/rls-check.mjs",
     "test:rls": "node apps/api/test/rls-check.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "bench:leads": "node scripts/bench-leads.mjs",
     "db:backfill:phones": "npm run backfill:phones -w @simplecrm/api"
   },
   "devDependencies": {

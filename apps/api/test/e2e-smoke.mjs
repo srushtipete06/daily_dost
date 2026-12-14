@@ -201,6 +201,27 @@ console.log('# stage history (A12)');
   ok(otherHist.every((c) => c.row.leadId !== lead.id), "exec2 sees no history for exec1's leads");
 }
 
+console.log('# a lead is only lost with a reason (B9)');
+{
+  const id = randomUUID();
+  const base = { name: 'Lost Probe', stage: 'New', temp: 'Warm', valueMinor: 0, currency: 'INR', tags: [], waOptIn: false, ownerId: users.exec1.user.id };
+  ok((await push(users.exec1.accessToken, [mut('leads', id, base)])).body.results?.[0]?.status === 'applied', 'a lead to lose');
+  const st = async (patch) => (await push(users.exec1.accessToken, [mut('leads', id, patch)])).body.results?.[0];
+  let r = await st({ stage: 'Lost' });
+  ok(r?.status === 'rejected' && r.reason === 'invalid', 'moving it to Lost without a reason is refused');
+  r = await st({ stage: 'Lost', lostReason: '  ' });
+  ok(r?.status === 'rejected', 'so is a blank reason');
+  ok((await push(users.exec1.accessToken, [mut('leads', randomUUID(), { ...base, stage: 'Lost' })])).body.results?.[0]?.status === 'rejected',
+    'and creating a lead straight into Lost without one');
+  r = await st({ stage: 'Lost', lostReason: 'Went with a competitor' });
+  ok(r?.status === 'applied', 'with a reason it is lost');
+  ok((await st({ lostReason: '' }))?.status === 'rejected', 'its reason cannot then be wiped');
+  ok((await st({ temp: 'Cold' }))?.status === 'applied', 'other edits to a lost lead still work');
+  const row = (await pull(users.exec1.accessToken)).changes.find((c) => c.entity === 'leads' && c.row.id === id)?.row;
+  ok(row?.stage === 'Lost' && row.lostReason === 'Went with a competitor', 'and the reason syncs to every device');
+  ok((await st({ stage: 'Proposal' }))?.status === 'applied', 'reopening it needs no reason');
+}
+
 console.log('# phone numbers in E.164 (A14)');
 {
   const id = randomUUID();

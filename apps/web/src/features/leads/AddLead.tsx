@@ -115,7 +115,7 @@ export function AddLead({ owner, onClose }: { owner: string; onClose: () => void
         <div className="grid3">
           {field('stage', 'Stage', (
             <select {...aria('stage')} value={d.stage} onChange={(e) => set({ stage: e.target.value })}>
-              {settings.stages.map((s) => <option key={s}>{s}</option>)}
+              {settings.stages.filter((s) => s !== settings.lostStage).map((s) => <option key={s}>{s}</option>)}{/* B9: lost is set with its reason, from the lead */}
             </select>))}
           {field('temp', 'Temperature', (
             <select {...aria('temp')} value={d.temp} onChange={(e) => set({ temp: e.target.value })}>

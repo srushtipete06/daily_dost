@@ -92,7 +92,7 @@ export function LeadForm({ lead, ownerId, onSave, onCancel }: {
       {text('phone', 'Phone', { keyboardType: 'phone-pad', placeholder: '+91 98765 43210' })}
       {text('email', 'Email', { keyboardType: 'email-address', autoCapitalize: 'none' })}
       {text('interest', 'Interested in')}
-      <Chips label="Stage" options={settings.stages} value={d.stage} onChange={(stage) => set({ stage })} error={errors.stage} />
+      <Chips label="Stage" options={settings.stages.filter((s) => s !== settings.lostStage || s === lead?.stage)} value={d.stage} onChange={(stage) => set({ stage })} error={errors.stage} />
       <Chips label="Temperature" options={TEMPERATURES} value={d.temp} onChange={(temp) => set({ temp })} error={errors.temp} />
       <Chips label="Source" options={settings.sources} value={d.source} onChange={(source) => set({ source })} error={errors.source} allowNone="Not known" />
       {text('value', `Potential value (${d.currency})`, { keyboardType: 'decimal-pad', placeholder: '0' })}

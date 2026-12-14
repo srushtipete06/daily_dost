@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { isDeepStrictEqual } from 'node:util';
 import type { PoolClient } from 'pg';
 import {
-  MIN_SYNC_PROTOCOL, SYNC_ENTITIES, SYNC_PROTOCOL, applyPatchLww, camelToSnake, can, canOnRow, compareHlc, isReadOnlyEntity, parseHlc, uuidv7, visibleOwnerIds,
+  MIN_SYNC_PROTOCOL, SYNC_ENTITIES, SYNC_PROTOCOL, applyPatchLww, camelToSnake, can, canOnRow, compareHlc, isReadOnlyEntity, missingLostReason, parseHlc, uuidv7, visibleOwnerIds,
   type Actor, type ConflictPage, type ConflictRecord, type Mutation, type Resource, type MutationResult, type Permission, type PulledChange, type PullResponse,
   type Page, type PushResponse, type SyncRow,
 } from '@simplecrm/shared';
@@ -334,8 +334,10 @@ export class SyncService {
     if (!parsed.success) return { id: m.id, status: 'rejected', reason: 'invalid' };
     patch = parsed.data as Record<string, unknown>;
 
+    let lostStage: string | null = null;
     if (m.entity === 'leads') {
       const settings = await this.settings.forClient(c, tenantId);
+      lostStage = settings.lostStage;
       // A14: store one spelling of a phone number, whatever the client typed.
       if ('phone' in patch) patch.phone = normalizePhone(patch.phone as string | null, settings.defaultRegion as never).value;
       // A16: stages are per-tenant data, so this is the only place that knows which are real.
@@ -347,6 +349,12 @@ export class SyncService {
     const res = def.resource;
     const ownerCol = camelToSnake(def.ownerField);
     const existing = (await c.query(`select * from ${def.table} where id = $1 for update`, [m.rowId])).rows[0];
+
+    // B9: a lead enters the lost stage with a reason, on every path (sync, REST, import).
+    if (lostStage && !patch.deletedAt
+      && missingLostReason(lostStage, existing && { stage: existing.stage, lostReason: existing.lost_reason }, patch)) {
+      return { id: m.id, status: 'rejected', reason: 'invalid' };
+    }
 
     if (existing) {
       const oldOwner = await this.visibilityOwner(c, m.entity, existing);

@@ -732,3 +732,31 @@ clock is when the row was first written, the latest when it last changed (`rowTi
 malformed URLs, and 50,000 leads filtered and sorted inside the test's budget); web typecheck and build in CI.
 **Not measured in a browser**: "60 fps at 50 k" is B28's to measure and record. Owner names appear only for
 people who can manage users (it is the only user list the API offers); everyone else filters by "Me" or "Anyone".
+
+## S3 (part) — B9 and B28 on `Dev2/b9-b28-won-lost-and-speed` (on top of B5)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B9** | Dev 2 | A lead enters the workspace's lost stage only with a reason. The rule is `missingLostReason` in `@simplecrm/shared` (`won-lost.ts`), and `applyMutation` refuses a change that breaks it, so sync, REST and import all obey it — the acceptance test's "on any client path". It is judged only when a change moves a lead into the lost stage or touches its reason, so leads lost before the rule stay editable. Web: `LostReasonDialog` on the board and in the drawer (six common reasons, one tap; anything else typed); before this, both screens sent `"Not specified"`. Mobile: the same reasons inline in the lead sheet. The drawer shows a lost lead's reason. |
+| **B28** | Dev 2 | CI now enforces a **bundle budget** (`scripts/check-bundle.mjs`) and a **50,000-lead query budget** (`scripts/bench-leads.mjs`). Dexie gets a version 2 with an `[entity+parent]` index (parent = `leadId`, back-filled on upgrade): the lead drawer's notes and messages are one index lookup instead of reading every note on the device. |
+
+**Measured in CI (B28), recorded here**
+
+| What | Measured | Budget |
+|---|---|---|
+| Entry chunk (gzip) | 108.8 kB | 130 kB |
+| Largest screen chunk (lead list, gzip) | 3.9 kB | 25 kB |
+| All JavaScript (gzip) | 115.8 kB | 200 kB |
+| CSS (gzip) | 2.9 kB | 10 kB |
+| 50k leads, no filter, newest first | 52.4 ms | 100 ms |
+| 50k leads, search "company 4" | 13.4 ms | 100 ms |
+| 50k leads, stage + temp + source, by value | 1.1 ms | 100 ms |
+| 50k leads, tag + owner + date range | 3.5 ms | 100 ms |
+| 50k leads, sort by stage | 12.8 ms | 100 ms |
+
+Medians of 7 runs on a GitHub Actions runner. Rendering is bounded by B5's virtualised list: the DOM holds the
+rows in view, about 20, at any count. **Not measured: frame rate while scrolling in a real browser** — that
+needs Playwright (A27); the budget scripts are where it would plug in.
+
+**Verified** — 4 unit tests for the lost rule, 9 black-box checks (create straight into Lost, blank reason,
+wiping a reason, editing an old lost lead, reopening), web and mobile typecheck: CI **ALL PASSED (173 checks)**.
