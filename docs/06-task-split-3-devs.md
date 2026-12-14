@@ -760,3 +760,24 @@ needs Playwright (A27); the budget scripts are where it would plug in.
 
 **Verified** — 4 unit tests for the lost rule, 9 black-box checks (create straight into Lost, blank reason,
 wiping a reason, editing an old lost lead, reopening), web and mobile typecheck: CI **ALL PASSED (173 checks)**.
+
+## S3 (part) — B7, B8 and B10 on `Dev2/b7-b8-b10-board-lead360-import` (on top of B9 + B28)
+
+| Task | Owner | What landed |
+|---|---|---|
+| **B7** | Dev 2 | Pipeline cards drag between the workspace's own stage columns (HTML5 drag-and-drop; the per-card select stays as the keyboard path). A move is a local write, so it is instant and holds offline until the next sync. Both paths go through `planStageMove` (shared): real stages only, only with `lead:update`, and the lost stage asks for B9's reason. |
+| **B8** | Dev 2 | The lead drawer is rebuilt as Lead 360: stage and temperature, one-tap actions (call, WhatsApp, email, log a call, add note, add task, mark won, mark lost), an editable next action that can become a task, score, WhatsApp reply, details, and one timeline of notes, calls, WhatsApp, stage changes and tasks. `buildTimeline` (shared) orders it by **event time** — a row's first write, a message's `createdAt`, a stage change's `at`, the clock of a task's `done` — never by when it reached the device; it reads through B28's index. |
+| **B10** | Dev 2 | An import wizard over A15's endpoint: choose a CSV (5 MB checked before upload), map columns with a first guess from real-world headers (`guessImportMapping`), see the dry-run report row by row, then import. **Export** downloads the scoped, audited CSV. The API's import field list now comes from shared, so the wizard and the server cannot drift. |
+
+**Verified** — 10 unit tests (timeline ordering against sync order, ties, deletes; every move rule; header guessing;
+CSV preview with quotes, CRLF and a BOM). CI: **ALL PASSED (173 checks)**; bundle entry 112.0 kB of 130.
+
+**Not done**
+
+- **XLSX.** There is no spreadsheet parser in the web bundle and none could be added here; the wizard asks for
+  "Save As → CSV". Adding SheetJS would cost about 100 kB gzip — over B28's budget unless loaded only by the wizard.
+- **The 5,000-row acceptance file** has not been run through the wizard in a browser; the server side of that path
+  is A15's and is covered by its own checks.
+- **Import's `valueMinor` column is taken as minor units** (A15 behaviour), so the wizard labels it "in paise /
+  cents". A "rupees" option belongs in A15.
+- **Not clicked through in a browser.**

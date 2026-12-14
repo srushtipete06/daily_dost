@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
-import { canOnRow, uuidv7, visibleOwnerIds, type Actor } from '@simplecrm/shared';
+import { canOnRow, LEAD_IMPORT_FIELDS, uuidv7, visibleOwnerIds, type Actor } from '@simplecrm/shared';
 import { DbService } from '../db/db.service';
 import { normalizePhone } from '../common/phone';
 import { parseCsv, toCsv } from '../common/csv';
@@ -21,7 +21,8 @@ export interface DuplicateCandidate {
   visible: boolean;
 }
 
-export const IMPORT_FIELDS = ['name', 'company', 'phone', 'email', 'interest', 'source', 'stage', 'temp', 'valueMinor', 'note'] as const;
+/** B10: one list, shared with the web import wizard. */
+export const IMPORT_FIELDS = LEAD_IMPORT_FIELDS;
 export type ImportField = (typeof IMPORT_FIELDS)[number];
 
 export interface ImportRowReport {

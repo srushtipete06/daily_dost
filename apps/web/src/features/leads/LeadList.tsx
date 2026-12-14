@@ -8,6 +8,7 @@ import type { Lead } from '../../app/types';
 import { useRows } from '../../sync/store';
 import { initial, money } from '../../ui/format';
 import { VirtualList } from '../../ui/VirtualList';
+import { exportLeads, ImportWizard } from './ImportWizard';
 import { useLeadQuery, useSavedViews } from './useLeadQuery';
 
 const ROW = 76;
@@ -41,6 +42,8 @@ export function LeadList() {
   const views = useSavedViews();
   const owners = useOwners();
   const [naming, setNaming] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [exportError, setExportError] = useState('');
 
   const shown = useMemo(() => applyLeadQuery(leads, query, user.id, settings.stages), [leads, query, user.id, settings.stages]);
   const total = useMemo(() => leads.filter((l) => !l.deletedAt).length, [leads]);
@@ -50,7 +53,16 @@ export function LeadList() {
 
   return (
     <section>
-      <h1>Leads</h1>
+      <div className="page-head">
+        <h1>Leads</h1>
+        <div className="actions">
+          {can(user.role, 'lead:create') && <button className="btn" onClick={() => setImporting(true)}>Import</button>}
+          {can(user.role, 'export:read') && (
+            <button className="btn" onClick={() => exportLeads().then(() => setExportError('')).catch(() => setExportError('Exporting needs a connection.'))}>Export</button>)}
+        </div>
+      </div>
+      {exportError && <div className="err" role="alert">{exportError}</div>}
+      {importing && <ImportWizard onClose={() => setImporting(false)} />}
       <div className="sub">
         {shown.length === total ? `${total} lead${total === 1 ? '' : 's'}` : `${shown.length} of ${total} leads`}
         {query.q && <> matching “{query.q}”</>}
