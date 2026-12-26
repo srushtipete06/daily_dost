@@ -5,6 +5,8 @@ import { useStages } from '../../app/settings-context';
 import type { Lead, Task } from '../../app/types';
 import { useRows } from '../../sync/store';
 import { money, initial } from '../../ui/format';
+import { EmptyState } from '../../ui/EmptyState';
+import { emptyListCopy } from '../../sync/state-copy';
 
 const endOfToday = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.getTime(); };
 const greeting = () => { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; };
@@ -38,7 +40,7 @@ export function Today() {
               <b>{t.title}</b>
               <span className="pill today">{new Date(t.dueAt!) < new Date() ? 'Overdue' : 'Today'}</span>
             </div>))}
-          {!due.length && <div className="empty">Nothing pending 🎉</div>}
+          {!due.length && <EmptyState {...emptyListCopy('task', false)} title="Nothing pending 🎉" description="You're caught up — no tasks due today." />}
         </div>
         <div className="panel"><h2>Leads needing attention</h2>
           {hot.map(({ l, s }) => (
@@ -49,7 +51,7 @@ export function Today() {
               </div>
               <button className="btn ghost" onClick={() => openLead(l.id)}>Open<span className="sr-only"> {l.name}</span></button>
             </div>))}
-          {!hot.length && <div className="empty">No active leads yet.</div>}
+          {!hot.length && <EmptyState {...emptyListCopy('lead', false)} title="No active leads yet." description="Your open leads will show here." />}
         </div>
       </div>
     </section>

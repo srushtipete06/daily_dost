@@ -8,8 +8,10 @@ import type { Lead } from '../../app/types';
 import { useRows } from '../../sync/store';
 import { initial, money } from '../../ui/format';
 import { VirtualList } from '../../ui/VirtualList';
+import { EmptyState } from '../../ui/EmptyState';
 import { exportLeads, ImportWizard } from './ImportWizard';
 import { useLeadQuery, useSavedViews } from './useLeadQuery';
+import { emptyListCopy } from '../../sync/state-copy';
 
 const ROW = 76;
 const SORT_LABEL: Record<(typeof LEAD_SORT_KEYS)[number], string> = {
@@ -171,7 +173,10 @@ export function LeadList() {
                   <span className="pill">{l.stage}</span>
                 </div>
               </button>)} />)
-          : <div className="empty">{total ? 'No leads match these filters.' : 'No leads yet.'}</div>}
+          : <EmptyState {...emptyListCopy('lead', n > 0)}
+            action={n > 0
+              ? { label: 'Clear filters', onClick: () => setQuery({ ...EMPTY_LEAD_QUERY, q: query.q, sort: query.sort, dir: query.dir }) }
+              : undefined} />}
       </div>
     </section>
   );

@@ -1,7 +1,21 @@
 import { isTauriRuntime } from './tauri-runtime';
 
-const BASE: string = import.meta.env.VITE_API_URL ?? 'http://localhost:3000';
+const VITE_BASE = import.meta.env.VITE_API_URL;
+const BASE: string = VITE_BASE ?? resolveApiBase();
 const KEY = 'simplecrm.session';
+
+/**
+ * Resolve the API base without a build-time secret. Production serves the app from $APP_DOMAIN
+ * and Caddy reverse-proxies /v1/* to the API (deploy/vps/Caddyfile), so the same origin works
+ * with no VITE_API_URL baked at build time. Dev runs Vite on a different port than the API, so
+ * localhost falls back to :3000.
+ */
+function resolveApiBase(): string {
+  if (typeof window === 'undefined' || !window.location?.origin) return 'http://localhost:3000';
+  const { hostname } = window.location;
+  if (hostname === 'localhost' || hostname === '127.0.0.1') return 'http://localhost:3000';
+  return window.location.origin;
+}
 const DESKTOP_SESSION_KEY = 'simplecrm.desktop.session';
 const DAY = 86_400_000;
 

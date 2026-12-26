@@ -63,9 +63,29 @@ describe('A2 · environment validation', () => {
       WA_VERIFY_TOKEN: 'v',
       SENTRY_DSN: 'https://public@example.invalid/1',
       METRICS_TOKEN: 'm'.repeat(32),
+      ALLOWED_ORIGINS: 'http://localhost:5173',
     } as NodeJS.ProcessEnv;
     expect(() => loadEnv(prod)).toThrow(/MAILER_TRANSPORT/);
     expect(loadEnv({ ...prod, MAILER_TRANSPORT: 'http', MAILER_HTTP_URL: 'https://relay.test/send' } as NodeJS.ProcessEnv).MAILER_TRANSPORT).toBe('http');
+  });
+
+  it('trims and validates ALLOWED_ORIGINS and requires it in production', () => {
+    const dev = loadEnv({ ...base, ALLOWED_ORIGINS: '  https://a.test , https://b.test  ' });
+    expect(dev.ALLOWED_ORIGINS).toEqual(['https://a.test', 'https://b.test']);
+    const completeProd = {
+      ...base,
+      NODE_ENV: 'production',
+      ALLOWED_ORIGINS: 'http://ok.test',
+      SENTRY_DSN: 'https://public@example.invalid/1',
+      METRICS_TOKEN: 'm'.repeat(32),
+      WA_APP_SECRET: 's',
+      WA_VERIFY_TOKEN: 'v',
+      MAILER_TRANSPORT: 'http',
+      MAILER_HTTP_URL: 'https://relay.test/send',
+    } as NodeJS.ProcessEnv;
+    expect(() => loadEnv(completeProd)).not.toThrow();
+    expect(() => loadEnv({ ...base, NODE_ENV: 'production' } as NodeJS.ProcessEnv)).toThrow(/ALLOWED_ORIGINS/);
+    expect(() => loadEnv({ ...base, ALLOWED_ORIGINS: 'not-a-url' })).toThrow(/ALLOWED_ORIGINS.*valid URL/);
   });
 
   it('knows about every variable the source actually reads', () => {

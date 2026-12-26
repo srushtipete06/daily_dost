@@ -16,9 +16,11 @@ export class RecordsController {
   constructor(private db: DbService, private sync: SyncService) {}
 
   private def(entity: string) {
-    const d = SYNC_ENTITIES[entity];
-    if (!d) throw new NotFoundException('unknown entity');
-    return d;
+    // A25: validate entity name to prevent injection - only allow known entities
+    if (!/^[a-z][a-z0-9]*$/.test(entity) || !SYNC_ENTITIES[entity]) {
+      throw new NotFoundException('unknown entity');
+    }
+    return SYNC_ENTITIES[entity];
   }
 
   /**

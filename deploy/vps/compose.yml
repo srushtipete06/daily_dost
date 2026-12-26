@@ -2,12 +2,33 @@ services:
   db:
     image: postgres:16
     restart: unless-stopped
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        mkdir -p /var/lib/postgresql/wal_archive
+        chown 999:999 /var/lib/postgresql/wal_archive
+        chmod 700 /var/lib/postgresql/wal_archive
+        exec docker-entrypoint.sh "$$@"
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=${PG_ARCHIVE_TIMEOUT_SECONDS:-300}
+      - -c
+      - archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f.tmp && mv /var/lib/postgresql/wal_archive/%f.tmp /var/lib/postgresql/wal_archive/%f
+      - -c
+      - max_wal_senders=4
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - postgres_wal_archive:/var/lib/postgresql/wal_archive
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -15,6 +36,67 @@ services:
       retries: 20
     networks:
       - data
+
+  db-backup:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_MIN_KEEP: ${BACKUP_MIN_KEEP:-2}
+    volumes:
+      - postgres_backups:/backups
+      - postgres_wal_archive:/var/lib/postgresql/wal_archive
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - data
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        mkdir -p /backups/base
+        while true; do
+          ts="$$(date -u +%Y%m%dT%H%M%SZ)"
+          tmp_dir="/backups/base/.tmp-$${ts}"
+          out_dir="/backups/base/$${ts}"
+          rm -rf "$${tmp_dir}"
+          mkdir -p "$${tmp_dir}"
+          echo "[db-backup] Starting base backup $${ts}"
+          pg_basebackup -D "$${tmp_dir}" -Ft -z -X fetch -c fast -l "simplecrm-$${ts}"
+          gzip -t "$${tmp_dir}/base.tar.gz"
+          test -f "$${tmp_dir}/backup_manifest"
+          printf 'BACKUP_ID=%s\nCREATED_AT_UTC=%s\n' "$${ts}" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$${tmp_dir}/metadata.env"
+          mv "$${tmp_dir}" "$${out_dir}"
+          echo "[db-backup] Completed verified backup $${out_dir}"
+
+          count="$$(find /backups/base -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l | tr -d ' ')"
+          if [ "$${count}" -gt "$${BACKUP_MIN_KEEP}" ]; then
+            for old in $$(find /backups/base -mindepth 1 -maxdepth 1 -type d ! -name '.*' -mtime "+$${BACKUP_RETENTION_DAYS}" | sort); do
+              cur="$$(find /backups/base -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l | tr -d ' ')"
+              if [ "$${cur}" -le "$${BACKUP_MIN_KEEP}" ]; then
+                break
+              fi
+              echo "[db-backup] Pruning expired base backup $${old}"
+              rm -rf "$${old}"
+            done
+          fi
+
+          oldest_backup="$$(find /backups/base -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort | head -n 1)"
+          if [ -n "$${oldest_backup}" ] && [ -f "$${oldest_backup}/base.tar.gz" ]; then
+            oldest_wal="$$(tar -xzOf "$${oldest_backup}/base.tar.gz" backup_label 2>/dev/null | sed -n 's/^START WAL LOCATION: .* (file \([^)]*\)).*/\1/p' | head -n 1 || true)"
+            if [ -n "$${oldest_wal}" ]; then
+              pg_archivecleanup -d /var/lib/postgresql/wal_archive "$${oldest_wal}" || true
+            fi
+          fi
+
+          sleep "$${BACKUP_INTERVAL_SECONDS}"
+        done
 
   redis:
     image: redis:7
@@ -98,6 +180,8 @@ services:
 
 volumes:
   postgres_data:
+  postgres_wal_archive:
+  postgres_backups:
   redis_data:
   caddy_data:
   caddy_config:

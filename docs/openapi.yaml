@@ -1108,3 +1108,99 @@ paths:
         '201': { description: Suggestions., content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { description: Tenant AI quota exhausted., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/push/tokens:
+    post:
+      tags: [push]
+      summary: Register an Expo/FCM/APNs push token for one of this user's devices.
+      description: |
+        C7. Bound to the device; the same token may move between devices. Requires a signed-in
+        session (the device must already exist in the device registry).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, token, platform]
+              properties:
+                deviceId: { type: string, minLength: 1, maxLength: 100 }
+                token: { type: string, minLength: 10, maxLength: 500 }
+                platform: { type: string, enum: [expo, fcm, apns] }
+      responses:
+        '201': { description: Registered. }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such device. }
+    get:
+      tags: [push]
+      summary: Active push tokens for a user. Your own; `userId=` needs `user:manage`.
+      description: C7. Lists tokens that are active (not revoked or invalid).
+      parameters:
+        - { name: userId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Tokens.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string, format: uuid }
+                    token: { type: string }
+                    platform: { type: string }
+                    active: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/push/tokens/revoke:
+    post:
+      tags: [push]
+      summary: Revoke one push token for one of this user's devices.
+      description: C7. Marks the token inactive so failed sends do not retry forever.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, token]
+              properties:
+                deviceId: { type: string, minLength: 1, maxLength: 100 }
+                token: { type: string, minLength: 10, maxLength: 500 }
+      responses:
+        '201': { description: Revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: No such device. }
+  /v1/push/send:
+    post:
+      tags: [push]
+      summary: Send a push to every active token of a user. Requires `user:manage`.
+      description: C7. Permanently invalid tokens are revoked; one failing token never blocks the others.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, title, body]
+              properties:
+                userId: { type: string, format: uuid }
+                title: { type: string, minLength: 1, maxLength: 200 }
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '200':
+          description: Send results.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent: { type: integer }
+                  failed: { type: integer }
+                  revoked: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '400': { $ref: '#/components/responses/ValidationFailed' }

@@ -252,3 +252,40 @@ jobs:
             gh release create "$RELEASE_TAG" release-assets/* latest.json --draft --title "Daily Dost $RELEASE_TAG" --notes "Signed desktop release $RELEASE_TAG"
           fi
           gh release edit "$RELEASE_TAG" --draft=false --latest
+
+  # A33 · Sentry symbol upload
+  sentry-symbol-upload:
+    needs: [publish]
+    runs-on: ubuntu-latest
+    if: always()
+    env:
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORGANIZATION: ${{ vars.SENTRY_ORGANIZATION || 'daily-dost' }}
+      SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT || 'simplecrm-desktop' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Sentry config for symbol upload
+        run: |
+          if [ -n "$SENTRY_DSN" ] && [ -n "$SENTRY_AUTH_TOKEN" ]; then
+            echo "Sentry credentials present - proceeding with symbol upload"
+          else
+            echo "Sentry credentials not set - skipping symbol upload (configure SENTRY_DSN and SENTRY_AUTH_TOKEN to enable)"
+          fi
+      - name: Install sentry-cli
+        if: env.SENTRY_DSN != '' && env.SENTRY_AUTH_TOKEN != ''
+        run: |
+          # sentry-cli is available on the ubuntu-latest runner via pre-installed tools
+          sentry-cli --version || pip install sentry-cli
+      - name: Upload Windows PDB symbols
+        if: env.SENTRY_DSN != '' && env.SENTRY_AUTH_TOKEN != ''
+        run: |
+          sentry-cli upload-dif -i "$SENTRY_ORGANIZATION" -p "$SENTRY_PROJECT" "$RELEASE_TAG" "target/release/simplecrm-desktop.exe" 2>&1 | tail -5
+      - name: Upload macOS dSYM symbols
+        if: env.SENTRY_DSN != '' && env.SENTRY_AUTH_TOKEN != ''
+        run: |
+          sentry-cli upload-dif -i "$SENTRY_ORGANIZATION" -p "$SENTRY_PROJECT" "$RELEASE_TAG" "target/release/bundle/macos/SimpleCRM.app" 2>&1 | tail -5
+      - name: Verify symbol upload
+        if: env.SENTRY_DSN != '' && env.SENTRY_AUTH_TOKEN != ''
+        run: |
+          sentry-cli releases -i "$SENTRY_ORGANIZATION" -p "$SENTRY_PROJECT" files "$RELEASE_TAG" list 2>&1 | tail -5

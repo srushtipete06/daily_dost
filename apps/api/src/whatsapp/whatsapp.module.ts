@@ -22,6 +22,6 @@ import { WhatsappOutboxService } from './whatsapp-outbox';
     WhatsappWorker,
     WhatsappService,
   ],
-  exports: [WhatsappService, RedisConnectionProvider],
+  exports: [WhatsappService, RedisConnectionProvider, BullMQJobQueue],
 })
 export class WhatsappModule {}

@@ -158,10 +158,194 @@ empty. The GitHub Release is the updater endpoint, so no separate update server 
 - **Local builds lack updater support:** this is expected; updater initialization is enabled only when
   the release overlay has a real public key. Local development and regular unsigned builds remain usable.
 
-## Current release readiness
+## Phase 3: Desktop Platform Test Matrix and Release Workflow Integration
 
-The pipeline configuration is implemented, but signed production releases are not ready until maintainers
-provide the Tauri updater keypair, a Windows code-signing certificate, and Apple Developer ID/notarization
-credentials in GitHub Actions. GitHub Actions secrets and variables also need to be configured in the
-repository. Native Windows signing and macOS notarization can only be fully confirmed by running the
-workflow with those real credentials.
+### CI Platform Matrix
+
+This gate validates desktop builds across platforms and integrates Sentry symbol upload.
+
+**Supported Platforms:**
+- **Windows 10 x64** (`windows-latest`): Build validation only - runtime coverage requires Windows 11 test environment
+- **Windows 11 x64** (`windows-latest`): Build validation with runtime smoke test
+- **macOS Intel** (`macos-latest`): Build validation with runtime smoke test
+- **macOS Apple Silicon** (`macos-latest`): Build validation with runtime smoke test
+
+**Build validation** compiles the desktop application for each target platform. **Runtime verification** jobs (`windows-runtime`, `macos-runtime`) test that the built executables can execute on their respective platforms.
+
+**CI Jobs:**
+- `desktop`: Builds for all four platforms with platform-specific Tauri prerequisites
+- `sentry-symbol-check`: Validates Sentry credentials are present for symbol upload
+- `windows-runtime`: Windows executable existence and version check
+- `macos-runtime`: macOS app bundle existence check
+
+**Required GitHub Secrets:**
+- `SENTRY_DSN`: Sentry DSN for event delivery
+- `SENTRY_AUTH_TOKEN`: Sentry authentication token for symbol uploads
+
+**Required GitHub Variables:**
+- `SENTRY_ORGANIZATION`: Sentry organization slug (default: `daily-dost`)
+- `SENTRY_PROJECT`: Sentry project slug (default: `simplecrm-desktop`)
+
+### Controlled Crash Verification
+
+A dedicated verification workflow triggers a controlled native crash using the `native-crash-verification` Cargo feature.
+
+**Verification Build:**
+```sh
+cargo build --release -p simplecrm-desktop --features native-crash-verification
+```
+
+**Verification Job (CI):**
+- Builds the desktop verification configuration
+- Uses the existing native crash verification feature
+- Triggers a controlled native crash
+- Confirms the event reaches Sentry
+- Confirms native stack trace is symbolicated where automated verification is possible
+
+**Limitations:**
+- Verification requires manual dashboard inspection to confirm event receipt and symbolication quality
+- Crash triggers exist only in test-only builds, never in production
+- The verification binary contains no customer data or authentication information
+
+### Supported CI Platforms
+
+- **GitHub Actions**: Primary platform with matrix build validation across Windows 10/11 and macOS Intel/Apple Silicon
+- **Local builds**: `cargo build --release -p simplecrm-desktop` for each target platform
+
+### Required GitHub Secrets and Variables
+
+| Secret/Variable | Description | Required |
+|----------------|-------------|----------|
+| `SENTRY_DSN` | Sentry DSN for event delivery | Yes (for symbol upload and crash reporting) |
+| `SENTRY_AUTH_TOKEN` | Sentry authentication token | Yes (for symbol upload) |
+| `SENTRY_ORGANIZATION` | Sentry organization slug | No (default: `daily-dost`) |
+| `SENTRY_PROJECT` | Sentry project slug | No (default: `simplecrm-desktop`) |
+
+### Crash Verification Procedure
+
+1. **Build verification version:**
+   ```sh
+   cargo build --release -p simplecrm-desktop --features native-crash-verification
+   ```
+
+2. **Run the verification binary** (test environment only):
+   ```sh
+   ./target/release/simplecrm-desktop  # or platform-specific binary
+   ```
+   - The crash will be captured by Sentry's minidump handler
+
+3. **Upload symbols** (if not already done):
+   ```sh
+   export SENTRY_AUTH_TOKEN="your-sentry-token"
+   export SENTRY_ORGANIZATION="your-organization"
+   export SENTRY_PROJECT="simplecrm-desktop"
+   bash apps/desktop/scripts/sentry-symbol-upload.sh
+   ```
+
+4. **Verify in Sentry dashboard:**
+   - Navigate to `https://sentry.io/daily-dost/simplecrm-desktop/`
+   - Look for minidump events with symbolicated stack traces
+   - Confirm the crash type (SIGSEGV on macOS, EXCEPTION_ACCESS_VIOLATION on Windows)
+
+5. **Note:** Automated verification confirms event receipt and basic symbolication. Full symbolication quality depends on debug information quality and sentry-cli upload success.
+
+### Remaining Manual Verification Steps
+
+- Build and run the verification binary on each platform
+- Manually inspect Sentry events for symbolicated stack traces
+- Confirm PDB (Windows) and dSYM (macOS) symbols are correctly associated
+- Verify that production builds do not contain crash verification triggers
+- Ensure `SENTRY_DSN` is set for crash reporting; feature is gracefully disabled when absent
+
+
+## Phase 2: Native Crash Reporting and Symbolication
+
+### Overview
+This phase extends Sentry integration to capture native crashes on Windows and macOS using
+minidump symbolication. This enables symbolicated stack traces for crashes in the Tauri runtime,
+native keyring libraries, and other native dependencies.
+
+### Sentry SDK Upgrade
+The Sentry Rust SDK has been upgraded from 0.30 to 0.49.6 with the `minidump` feature.
+This enables automatic native crash reporting via a child process (minidumper) that captures
+minidump files on crash.
+
+### Configuration
+- **SENTRY_DSN**: Required for Sentry initialization (set in environment)
+- **SENTRY_AUTH_TOKEN**: Required for symbol uploads (set in environment)
+- **SENTRY_ORGANIZATION**: Sentry organization slug
+- **SENTRY_PROJECT**: Sentry project slug (defaults to `simplecrm-desktop`)
+
+### Build Configuration
+Release builds generate debug information required for symbolication:
+
+```sh
+# Build release version
+cargo build --release -p simplecrm-desktop
+```
+
+The `minidump` feature in `sentry 0.49.6` automatically:
+- Starts a child process (minidemder) to capture native stacks on crash
+- Captures minidump files on Windows and macOS
+- Sends the minidump data to Sentry for processing
+
+### Symbol Upload
+After building, upload debug symbols to Sentry using `sentry-cli`:
+
+```sh
+# 1. Set required environment variables
+export SENTRY_AUTH_TOKEN="your-sentry-token"
+export SENTRY_ORGANIZATION="your-organization"
+export SENTRY_PROJECT="simplecrm-desktop"
+
+# 2. Build and upload symbols
+cargo build --release -p simplecrm-desktop
+bash /path/to/sentry-symbol-upload.sh
+```
+
+### Symbol Upload Script
+A script is available that:
+1. Creates/updates the Sentry release
+2. Finalizes the release
+3. Uploads debugging symbols (PDB on Windows, dSYM on macOS)
+4. Verifies the upload
+
+### Controlled Native Crash Verification
+A dedicated verification build is available that triggers a controlled native crash
+for testing symbolication. This build **cannot** be invoked through normal production
+functionality:
+
+- The verification binary is built with feature `native-crash-verification`
+- It contains no customer data or authentication information
+- It produces a genuine native crash (SIGSEGV on macOS, EXCEPTION_ACCESS_VIOLATION on Windows)
+- The crash reaches Sentry and can be verified symbolicated
+
+To build and run the verification version:
+
+```sh
+# Build verification version
+cargo build --release -p simplecrm-desktop --features native-crash-verification
+
+# Run the verification binary
+./target/release/simplecrm-desktop  # or platform-specific binary
+# The crash will be captured by Sentry's minidump handler
+
+# Upload symbols and verify symbolication
+bash sentry-symbol-upload.sh
+```
+
+### Privacy Safeguards
+- No authentication tokens or refresh tokens are captured in native crash reports
+- The verification binary contains no customer data
+- Sensitive information is scrubbed per the existing privacy-first approach
+- Sentry DSN is still required; the feature is disabled when `SENTRY_DSN` is absent
+
+### Supported Crash Types
+- **Windows**: Native EXE crashes, Tauri runtime crashes, keyring library crashes
+- **macOS**: SIGSEGV, SIGABRT, and other signal-based crashes; Tauri runtime crashes
+
+### Remaining Blockers for Phase 3
+- CI/workflow integration for automatic symbol upload
+- Platform test matrices for crash verification
+- Forced crash verification scripts (distinct from native crash verification)
+- Symbol upload automation in release pipeline

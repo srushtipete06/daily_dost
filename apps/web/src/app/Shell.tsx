@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
 import { can } from '@simplecrm/shared';
 import { AddLead } from '../features/leads/AddLead';
@@ -11,9 +11,13 @@ import { useOpenLead, useSearchQuery } from './navigation';
 import { ROUTES } from './routes';
 import { useSession } from './session-context';
 import { OfflineBanner } from './OfflineBanner';
+import { PwaBanner } from './PwaBanner';
+import { pwa, usePwaState } from './pwa';
 import { ThemeSelector } from './ThemeSelector';
 import { DesktopUpdater } from './DesktopUpdater';
 import { AppLockControls } from './AppLock';
+import { useKeyboardShortcuts, type Shortcut } from './keyboard-shortcuts';
+import { ShortcutsHelp } from './ShortcutsHelp';
 
 /**
  * B2 · App shell: role-aware nav, search, sync status, modals and the command palette.
@@ -28,6 +32,9 @@ export function Shell({ onLogout }: { onLogout: () => void }) {
   const [modal, setModal] = useState<'lead' | 'task' | null>(null);
   const [palette, setPalette] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pwaState = usePwaState();
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
     try { const saved = localStorage.getItem('dailydost.theme'); return saved === 'dark' || saved === 'system' ? saved : 'light'; } catch { return 'light'; }
   });
@@ -40,18 +47,20 @@ export function Shell({ onLogout }: { onLogout: () => void }) {
     return () => media.removeEventListener('change', apply);
   }, [theme]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPalette((p) => !p); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  const shortcuts: Shortcut[] = [
+    { key: 'k', mod: true, label: 'Command palette', desc: 'Jump to a screen, a person, or an action.', run: () => setPalette((p) => !p) },
+    { key: '/', global: true, label: 'Search', desc: 'Focus the shell search box.', run: () => { searchRef.current?.focus(); } },
+    { key: 's', label: 'Sync now', desc: 'Push pending changes up and pull the latest down.', run: () => void syncNow().catch(() => undefined) },
+    { key: '?', label: 'Shortcuts help', desc: 'Show this list of keyboard shortcuts.', run: () => setShortcutsHelpOpen(true) },
+  ];
+
+  useKeyboardShortcuts(shortcuts);
 
   const actions: Command[] = [
     { id: 'sync', label: 'Sync now', hint: 'Action', run: () => void syncNow().catch(() => undefined) },
     ...(can(role, 'lead:create') ? [{ id: 'add-lead', label: 'Add a lead', hint: 'Action', run: () => setModal('lead') }] : []),
     ...(can(role, 'task:create') ? [{ id: 'add-task', label: 'Add a task', hint: 'Action', run: () => setModal('task') }] : []),
+    ...(pwaState.canInstall && !pwaState.installed ? [{ id: 'install-pwa', label: 'Install app', hint: 'Action', run: () => void pwa.promptInstall() }] : []),
     { id: 'logout', label: 'Sign out', hint: 'Action', run: onLogout },
   ];
 
@@ -74,18 +83,19 @@ export function Shell({ onLogout }: { onLogout: () => void }) {
 
       <main className="main" id="main">
         <header className="top">
-          <input className="search" placeholder="Search a person or company…" value={q}
-            onChange={(e) => setQ(e.target.value)} aria-label="Search" />
+          <input ref={searchRef} className="search" placeholder="Search a person or company…" value={q}
+            onChange={(e) => setQ(e.target.value)} aria-label="Search" aria-keyshortcuts="/" />
           <div className="top-actions">
             <SyncCenter />
-            <button className="btn" onClick={() => setPalette(true)} aria-keyshortcuts="Meta+K Control+K">Search ⌘K</button>
-            <button className="btn" onClick={() => void syncNow().catch(() => undefined)}>Sync now</button>
+            <button className="btn" onClick={() => setPalette(true)} aria-keyshortcuts="Mod+K">Command palette ⌘K</button>
+            <button className="btn" onClick={() => void syncNow().catch(() => undefined)} aria-keyshortcuts="s">Sync now</button>
             {can(role, 'task:create') && <button className="btn" onClick={() => setModal('task')}>+ Task</button>}
             {can(role, 'lead:create') && <button className="btn primary" onClick={() => setModal('lead')}>+ Add lead</button>}
           </div>
         </header>
 
         <OfflineBanner />
+        <PwaBanner />
         <Suspense fallback={<div className="empty">Loading…</div>}>
           <Routes>
             {nav.map((r) => <Route key={r.path} path={r.path} element={<r.Component />} />)}
@@ -108,6 +118,7 @@ export function Shell({ onLogout }: { onLogout: () => void }) {
       {modal === 'lead' && <AddLead owner={session.user.id} onClose={() => setModal(null)} />}
       {modal === 'task' && <AddTask assignee={session.user.id} onClose={() => setModal(null)} />}
       {palette && <CommandPalette routes={nav} actions={actions} onClose={() => setPalette(false)} />}
+      {shortcutsHelpOpen && <ShortcutsHelp shortcuts={shortcuts} onClose={() => setShortcutsHelpOpen(false)} />}
     </div>
   );
 }

@@ -40,6 +40,18 @@ export const envSchema = z.object({
   MAILER_HTTP_TOKEN: z.string().optional(),
   MAILER_OUTBOX_DIR: z.string().optional(),
 
+  // A25 · CORS - comma-separated list of allowed origins (required in production)
+  ALLOWED_ORIGINS: z
+    .string()
+    .optional()
+    .transform((val) =>
+      val ? val.split(',').map((o) => o.trim()).filter(Boolean) : [],
+    )
+    .refine(
+      (arr) => arr.every((o) => { try { new URL(o); return true; } catch { return false; } }),
+      { message: 'each ALLOWED_ORIGINS entry must be a valid URL' },
+    ),
+
   // WhatsApp Cloud API
   WA_APP_SECRET: z.string().optional(),
   WA_VERIFY_TOKEN: z.string().optional(),
@@ -61,6 +73,10 @@ export const envSchema = z.object({
   A22_BENCH_DATABASE_URL: z.string().url().optional(),
   A22_BENCH_ROWS: z.coerce.number().int().positive().optional(),
   A22_BENCH_SAMPLES: z.coerce.number().int().positive().optional(),
+
+  // C29 · scheduled jobs (campaign dispatch, reminder pushes). `off` stops the schedulers;
+  // score refresh stays controlled by SCORING_NIGHTLY.
+  JOBS_SCHEDULER: z.enum(['on', 'off']).default('on'),
 })
   .superRefine((env, ctx) => {
     const add = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
@@ -73,6 +89,8 @@ export const envSchema = z.object({
       if (!env.METRICS_TOKEN) add('METRICS_TOKEN', 'required in production to protect the metrics endpoint');
       if (env.MAILER_TRANSPORT === 'log') add('MAILER_TRANSPORT', 'must be http in production: invite and reset links would only reach the log');
       if (env.MAILER_OUTBOX_DIR) add('MAILER_OUTBOX_DIR', 'must not be set in production: it writes sign-in links to disk');
+      if (env.ALLOWED_ORIGINS.length === 0)
+        add('ALLOWED_ORIGINS', 'required in production: set a comma-separated list of allowed origins');
       if (!env.WA_APP_SECRET) add('WA_APP_SECRET', 'required in production: webhook signatures cannot be verified without it');
       if (!env.WA_VERIFY_TOKEN) add('WA_VERIFY_TOKEN', 'required in production: Meta cannot complete the webhook handshake');
       for (const k of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'] as const)

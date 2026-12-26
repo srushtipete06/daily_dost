@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import type { SyncStatus } from '@simplecrm/sync';
-import { dismissRejected, retryRejected, useRejections, useSyncState } from './store';
+import { dismissRejected, retryRejected, syncNow, useRejections, useSyncState } from './store';
 import { ConflictInbox } from './ConflictInbox';
+import { EmptyState, ErrorState } from '../ui/EmptyState';
+import { syncErrorCopy, rejectionCopy } from './state-copy';
 
 const STATUS_LABEL: Record<SyncStatus, string> = {
   idle: 'Up to date',
@@ -57,6 +59,11 @@ export function SyncCenter() {
         {sync.pending > 0 && ` · ${sync.pending} pending`}
       </span>
 
+      {sync.status === 'error' && (
+        <ErrorState {...syncErrorCopy('error', sync.pending)}
+          action={{ label: 'Sync now', onClick: () => void syncNow().catch(() => undefined) }} />
+      )}
+
       {sync.status === 'upgrade' && (
         <p className="note" role="alert">
           {sync.upgradeMessage || 'This app needs an update before it can sync.'}
@@ -77,7 +84,7 @@ export function SyncCenter() {
       <details className="sync-section" open={active.length > 0}>
         <summary>Rejected changes ({active.length})</summary>
         {actionError && <p className="err" role="alert">{actionError}</p>}
-        {active.length === 0 ? <p>No rejected changes need attention.</p> : (
+        {active.length === 0 ? <EmptyState {...rejectionCopy(active.length, history.length)} /> : (
           <ul className="sync-list">
             {active.map((record) => {
               const fields = Object.keys(record.mutation.patch ?? {});

@@ -20,10 +20,43 @@ async function bootstrap() {
   app.enableShutdownHooks();
   const logger = app.get(Logger);
   app.useLogger(logger);
-  app.use(helmet());
-  app.enableCors({ origin: true, credentials: false }); // tighten to known origins in production
+
+  // A25: Security headers - helmet with enhanced configuration
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:', 'https:'],
+        connectSrc: ["'self'", 'https:'],
+        fontSrc: ["'self'"],
+        objectSrc: ["'none'"],
+        mediaSrc: ["'self'"],
+        frameSrc: ["'none'"],
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+  }));
+
+  // A25: CORS - tighten to known origins in production (required there; dev defaults to localhost)
+  const devDefaults = ['http://localhost:5173', 'http://localhost:3001', 'http://127.0.0.1:5173'];
+  const allowedOrigins =
+    env.NODE_ENV === 'production'
+      ? env.ALLOWED_ORIGINS
+      : env.ALLOWED_ORIGINS.length > 0
+        ? env.ALLOWED_ORIGINS
+        : devDefaults;
+  app.enableCors({
+    origin: allowedOrigins,
+    credentials: false, // JWT in Authorization header, no cookies needed
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID'],
+    maxAge: 86400, // 24 hours preflight cache
+  });
+
   app.useGlobalFilters(new AllExceptionsFilter(logger));
   await app.listen(env.PORT);
-  logger.log({ event: 'api.started', port: env.PORT });
+  logger.log({ event: 'api.started', port: env.PORT, allowedOrigins });
 }
 bootstrap();

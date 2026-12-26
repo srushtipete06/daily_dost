@@ -3,6 +3,8 @@ import { useSession } from '../../app/session-context';
 import { can } from '@simplecrm/shared';
 import { engine, useRows } from '../../sync/store';
 import { dateTime } from '../../ui/format';
+import { EmptyState } from '../../ui/EmptyState';
+import { emptyListCopy } from '../../sync/state-copy';
 
 /** M5 · Task list. */
 export function TaskList() {
@@ -30,7 +32,7 @@ export function TaskList() {
             </div>
             <span className="pill">{dateTime(t.dueAt)}</span>
           </div>))}
-        {!sorted.length && <div className="empty">No tasks.</div>}
+        {!sorted.length && <EmptyState {...emptyListCopy('task', false)} />}
       </div>
     </section>
   );

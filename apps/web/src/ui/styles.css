@@ -55,6 +55,13 @@ h2{font-size:var(--t-lg)}
 .map-row small{display:block;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .report{max-height:40vh;overflow:auto;padding-left:0;list-style:none;display:flex;flex-direction:column;gap:var(--s1);font-size:var(--t-sm)}
 .empty{color:var(--muted);padding:var(--s4) 0}
+/* B29 · error, empty and conflict states */
+.empty-state,.error-state{display:flex;flex-direction:column;align-items:center;gap:var(--s2);padding:var(--s5) var(--s4);text-align:center;color:var(--muted)}
+.empty-state{role:status}
+.error-state{role:alert;border:1px solid var(--line);background:var(--danger-soft);border-radius:var(--r-md)}
+.empty-title,.error-title{margin:0;font-size:var(--t-lg);color:var(--ink)}
+.empty-desc,.error-msg{margin:0;font-size:var(--t-sm);color:var(--muted);max-width:420px}
+.error-actions{display:flex;gap:var(--s2);justify-content:center;flex-wrap:wrap;margin-top:var(--s1)}
 .err{color:var(--danger-ink);font-size:var(--t-sm)}
 .desktop-updater{display:grid;gap:var(--s2);margin-bottom:var(--s3)}
 .desktop-updater__status{color:var(--muted);font-size:var(--t-xs)}
@@ -62,6 +69,8 @@ h2{font-size:var(--t-lg)}
 .note{background:var(--surface-2);border:1px solid var(--line);padding:var(--s3);border-radius:var(--r-md);margin-top:var(--s2);font-size:var(--t-md)}
 .note.warn{background:var(--warn-soft);border-color:var(--warn);color:var(--ink)}
 .note .btn{margin-left:var(--s1)}
+.pwa-banner{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);flex-wrap:wrap}
+.pwa-banner .btn{margin-left:0}
 
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-xl);padding:19px;box-shadow:var(--shadow)}
 /* B16 · AI usage */

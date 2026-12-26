@@ -6,12 +6,18 @@ import { AuthService } from './auth.service';
 import { Ctx, Public, RequestCtx } from './decorators';
 
 const password = z.string().min(10).max(200);
-const acceptSchema = z.object({ token: z.string().min(10).max(300), password, deviceId: z.string().optional() });
-const forgotSchema = z.object({ tenant: z.string().min(1), email: z.string().email() });
+const acceptSchema = z.object({ token: z.string().min(10).max(300), password, deviceId: z.string().max(100).optional() });
+const forgotSchema = z.object({ tenant: z.string().min(1).max(100), email: z.string().email().max(200) });
 const resetSchema = z.object({ token: z.string().min(10).max(300), password });
 
-const loginSchema = z.object({ tenant: z.string().min(1), email: z.string().email(), password: z.string().min(1), deviceId: z.string().optional() });
-const refreshSchema = z.object({ refreshToken: z.string().min(10), deviceId: z.string().optional() });
+// A25: Added max length constraints to prevent abuse
+const loginSchema = z.object({
+  tenant: z.string().min(1).max(100),
+  email: z.string().email().max(200),
+  password: z.string().min(1).max(500),
+  deviceId: z.string().max(100).optional()
+});
+const refreshSchema = z.object({ refreshToken: z.string().min(10).max(500), deviceId: z.string().max(100).optional() });
 
 @Controller('v1/auth')
 export class AuthController {

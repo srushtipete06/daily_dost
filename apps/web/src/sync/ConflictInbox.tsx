@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fetchConflicts, formatConflictValue, type ConflictRecord } from './conflicts';
+import { EmptyState } from '../ui/EmptyState';
+import { conflictCopy } from './state-copy';
 
 export function ConflictInbox() {
   const [items, setItems] = useState<ConflictRecord[]>([]);
@@ -32,7 +34,7 @@ export function ConflictInbox() {
       <h3 id="conflict-heading">Conflict history</h3>
       {loading && <p role="status">Loading conflict history…</p>}
       {error && <p className="err" role="alert">{error}</p>}
-      {!loading && !error && items.length === 0 && <p>No recorded conflicts.</p>}
+      {!loading && !error && items.length === 0 && <EmptyState {...conflictCopy(false)} />}
       <ul className="sync-list">
         {items.map((item) => (
           <li key={item.id}>

@@ -9,16 +9,24 @@ const pushSchema = z.object({
   deviceId: z.string().min(1).max(100),
   mutations: z.array(z.object({
     id: z.string().min(1).max(100),
-    entity: z.string(),
+    entity: z.string().min(1).max(50), // A25: prevent entity injection
     rowId: z.string().uuid(),
     op: z.enum(['upsert', 'delete']),
-    patch: z.record(z.unknown()).optional(),
+    patch: z.record(z.unknown()).refine(
+      // A25: limit patch size to prevent DoS
+      (val) => JSON.stringify(val).length <= 1_000_000,
+      { message: 'patch exceeds 1MB limit' }
+    ).optional(),
     hlc: z.string().regex(/^\d{13}-\d{4}-.+$/),
     baseClocks: z.record(z.union([
       z.string().regex(/^\d{13}-\d{4}-.+$/),
       z.null(),
     ])).optional(),
-  })).max(200),
+  })).max(200).refine(
+    // A25: total mutations size limit
+    (mutations) => JSON.stringify(mutations).length <= 2_000_000,
+    { message: 'total mutations exceed 2MB limit' }
+  ),
 });
 
 export const conflictsQuerySchema = z.object({
