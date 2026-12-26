@@ -296,3 +296,30 @@ textarea{min-height:70px}
 .frow select,.frow input{border:1px solid var(--line-strong);border-radius:var(--r-md);padding:6px var(--s2);background:var(--surface)}
 .fchip{border:1px solid var(--line-strong);background:var(--surface);border-radius:var(--r-pill);padding:5px 12px;font-size:var(--t-sm);min-height:32px}
 .fchip.on{background:var(--brand);border-color:var(--brand);color:var(--on-brand)}
+
+/* B14 · WhatsApp inbox */
+.inbox{display:grid;grid-template-columns:minmax(260px,340px) 1fr;gap:var(--s3);min-height:calc(100vh - 120px)}
+.inbox-list ul{list-style:none;margin:0;padding:0}
+.inbox-head{display:flex;flex-direction:column;gap:var(--s2);margin-bottom:var(--s2)}
+.inbox-head h1{display:flex;align-items:center;gap:var(--s2)}
+.thread{display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;padding:var(--s2);border:0;border-bottom:1px solid var(--line);background:none;color:inherit;cursor:pointer}
+.thread.active{background:var(--surface-2,rgba(0,0,0,.05))}
+.thread.unread b{font-weight:800}
+.thread-top,.thread-bottom{display:flex;justify-content:space-between;gap:var(--s2)}
+.thread .preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.pill{display:inline-block;min-width:1.4em;padding:0 .45em;border-radius:999px;background:var(--brand,#2f6f5e);color:#fff;font-size:.8em;text-align:center}
+.inbox-thread{display:flex;flex-direction:column;gap:var(--s2);min-width:0}
+.inbox-thread.empty{align-items:center;justify-content:center;color:var(--muted)}
+.thread-head{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+.csw{padding:var(--s2);border-radius:8px;font-size:.9em}
+.csw.open{background:rgba(47,111,94,.1)}
+.csw.closed{background:rgba(180,120,0,.12)}
+.bubbles{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--s2);overflow-y:auto;flex:1}
+.bubble{max-width:72%;padding:var(--s2) var(--s3);border-radius:12px;white-space:pre-wrap;word-break:break-word}
+.bubble.in{align-self:flex-start;background:var(--surface-2,rgba(0,0,0,.05))}
+.bubble.out{align-self:flex-end;background:rgba(47,111,94,.15)}
+.bubble small{display:block;text-align:right;color:var(--muted)}
+.tick.read{color:#2b7cd3}
+.tick.bad{color:var(--danger,#b3261e);font-weight:700}
+.composer input{flex:1}
+@media (max-width:760px){.inbox{grid-template-columns:1fr}}

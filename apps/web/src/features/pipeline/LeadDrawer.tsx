@@ -152,7 +152,7 @@ export function LeadDrawer({ id, role, userId, onClose }: { id: string; role: Ro
         <div className="note"><b>Lead score: {score.score}/100</b><br /><small>{score.reasons.join(' · ')}</small></div>
 
         {can(role, 'message:send') && (
-          <div className="note"><b>WhatsApp reply</b>
+          <div className="note"><b>WhatsApp reply</b> {msgs.length > 0 && <a className="btn ghost" href={`#/inbox?lead=${id}`}>Open conversation</a>}
             <form className="row-inline" onSubmit={(e) => {
               e.preventDefault(); if (!reply.trim()) return;
               engine!.create('messages', { leadId: id, body: reply.trim(), templateName: null, templateVars: null })

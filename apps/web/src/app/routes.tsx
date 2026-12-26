@@ -24,6 +24,8 @@ export const ROUTES: RouteDef[] = [
     Component: lazy(() => import('../features/pipeline/Pipeline').then((m) => ({ default: m.Pipeline }))) },
   { path: '/tasks', label: 'Tasks', short: 'Tasks', perm: 'task:read', module: 'M5',
     Component: lazy(() => import('../features/tasks/TaskList').then((m) => ({ default: m.TaskList }))) },
+  { path: '/inbox', label: 'Inbox', short: 'Inbox', perm: 'message:read', module: 'M8c',
+    Component: lazy(() => import('../features/inbox/Inbox').then((m) => ({ default: m.Inbox }))) },
   { path: '/marketing', label: 'Marketing', short: 'AI', perm: 'ai:use', module: 'M10',
     Component: lazy(() => import('../features/marketing/Marketing').then((m) => ({ default: m.Marketing }))) },
 ];
