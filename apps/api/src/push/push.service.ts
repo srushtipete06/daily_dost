@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException, Optional, UnauthorizedException } from '@nestjs/common';
 import { PinoLogger } from 'nestjs-pino';
 import { errorType, sanitizeLogFields } from '../common/log-sanitizer';
 import { DbService } from '../db/db.service';
@@ -37,7 +37,8 @@ export class PushService {
   constructor(
     private readonly db: DbService,
     private readonly log: PinoLogger,
-    provider?: PushProvider,
+    // Tests pass a fake; in the app Nest has nothing to inject here, so the log provider is used.
+    @Optional() provider?: PushProvider,
   ) {
     this.provider = provider ?? new LogPushProvider(log);
   }
