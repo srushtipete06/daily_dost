@@ -1,6 +1,7 @@
 import * as SQLite from 'expo-sqlite';
 import type { Mutation, SyncRow } from '@simplecrm/shared';
 import type { StorageAdapter } from '@simplecrm/sync';
+import { destroyEncrypted, openEncrypted } from './db-crypto';
 
 /** The lead a note, message or task hangs off, kept in its own indexed column (C9). */
 const parentOf = (row: SyncRow) => (typeof row.leadId === 'string' ? row.leadId : null);
@@ -11,13 +12,13 @@ const UPSERT = 'INSERT OR REPLACE INTO rows(entity,id,json,parent) VALUES(?,?,?,
  * SQLite StorageAdapter for mobile. Rows are stored as JSON per (entity,id), plus a `parent` column
  * so a lead's own notes, tasks and messages are one indexed lookup instead of a scan (C9).
  * Bulk writes reuse one prepared statement inside one transaction: 50 k rows is one fsync, not 50 k.
- * Production: open with SQLCipher (expo-sqlite `useSQLCipher` config plugin) and keep the key in SecureStore.
+ * C3 · The file is SQLCipher-encrypted with a per-user key from the keychain; see db-crypto.ts.
  */
 export class SqliteAdapter implements StorageAdapter {
   private constructor(private db: SQLite.SQLiteDatabase) {}
 
   static async open(name: string) {
-    const db = await SQLite.openDatabaseAsync(`${name}.db`);
+    const db = await openEncrypted(name);
     await db.execAsync(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -49,10 +50,13 @@ export class SqliteAdapter implements StorageAdapter {
    * file cannot be deleted because another connection still holds it, then deletes the file.
    */
   static async destroy(name: string) {
-    const db = await SQLite.openDatabaseAsync(`${name}.db`);
-    try { await db.execAsync('DELETE FROM rows; DELETE FROM outbox; DELETE FROM meta;'); } catch { /* tables never created */ }
-    await db.closeAsync().catch(() => undefined);
-    await SQLite.deleteDatabaseAsync(`${name}.db`).catch(() => undefined);
+    try {
+      const db = await openEncrypted(name);
+      try { await db.execAsync('DELETE FROM rows; DELETE FROM outbox; DELETE FROM meta;'); } catch { /* tables never created */ }
+      await db.closeAsync().catch(() => undefined);
+    } catch { /* no key or no file: nothing readable to empty */ }
+    // C3 · Deleting the key as well means any copy of the file that survives stays unreadable.
+    await destroyEncrypted(name);
   }
 
   async getRow(e: string, id: string) {

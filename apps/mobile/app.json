@@ -32,7 +32,12 @@
         }
       ],
       "expo-secure-store",
-      "expo-sqlite",
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true
+        }
+      ],
       "expo-asset"
     ],
     "scheme": "simplecrm",
