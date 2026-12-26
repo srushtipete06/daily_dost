@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useMemo, useState, type ReactNode } from 'react';
 import { FlatList, Linking, Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { can, leadScore, LOST_REASONS, type SyncRow } from '@simplecrm/shared';
 import { useSession } from '../../app/session-context';
@@ -6,6 +6,7 @@ import { useStages } from '../../app/settings-context';
 import type { ScreenProps } from '../../app/routes';
 import { card, h1, sub, t } from '../../ui/theme';
 import { LeadForm } from './LeadForm';
+import { LeadThread } from './LeadThread';
 
 type LeadRow = SyncRow & {
   name: string; company?: string | null; phone?: string | null; email?: string | null; interest?: string | null;
@@ -97,7 +98,9 @@ export function LeadsScreen({ sync, openLead, openLeadId }: ScreenProps) {
               onSave={async (patch) => { await sync.mutate('leads', open.id, patch); setEditing(false); }} />
           : <LeadSheet lead={open} stages={stages} lostStage={lostStage} canEdit={can(role, 'lead:update')} onEdit={() => setEditing(true)}
               onStage={(stage, lostReason) => void sync.mutate('leads', open.id, lostReason ? { stage, lostReason } : { stage })}
-              onClose={() => openLead(null)} />)}
+              onClose={() => openLead(null)}>
+              <LeadThread sync={sync} lead={open} userId={sess.user.id} role={role} />
+            </LeadSheet>)}
       </Modal>
     </View>
   );
@@ -110,9 +113,9 @@ function Row({ label, value }: { label: string; value?: string | null }) {
     </View>) : null;
 }
 
-function LeadSheet({ lead, stages, lostStage, canEdit, onStage, onEdit, onClose }: {
+function LeadSheet({ lead, stages, lostStage, canEdit, onStage, onEdit, onClose, children }: {
   lead: LeadRow; stages: readonly string[]; lostStage: string; canEdit: boolean;
-  onStage: (stage: string, lostReason?: string) => void; onEdit: () => void; onClose: () => void;
+  onStage: (stage: string, lostReason?: string) => void; onEdit: () => void; onClose: () => void; children?: ReactNode;
 }) {
   const digits = (lead.phone ?? '').replace(/\D/g, '');
   const action = (label: string, onPress: () => void, primary = false) => (
@@ -186,6 +189,7 @@ function LeadSheet({ lead, stages, lostStage, canEdit, onStage, onEdit, onClose 
       {!canEdit && <Text style={{ color: t.muted, fontSize: t.text.xs, marginTop: t.s[2] }}>You can see this lead but not change it.</Text>}
 
       {lead.note ? <View style={{ ...card(), marginTop: t.s[4] }}><Text style={{ color: t.ink }}>{lead.note}</Text></View> : null}
+      {children}
     </ScrollView>
   );
 }
